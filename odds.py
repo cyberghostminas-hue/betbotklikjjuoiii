@@ -1756,6 +1756,57 @@ async def cmd_whoami(update, context):
 # ============================================================================
 # MAIN
 # ============================================================================
+async def cmd_diagodds(update, context):
+    """Diagnóstico de The Odds API. Solo admin."""
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    await update.message.reply_text("🔍 Probando The Odds API...")
+
+    BASE = "https://api.the-odds-api.com/v4"
+    LIGA = "soccer_italy_serie_a"
+    key = ODDS_API_KEY
+
+    tests = [
+        ("A: solo apiKey",          {"apiKey": key}),
+        ("B: +regions=eu",          {"apiKey": key, "regions": "eu"}),
+        ("C: +markets=h2h",         {"apiKey": key, "regions": "eu", "markets": "h2h"}),
+        ("D: +bookmakers=pinnacle", {"apiKey": key, "regions": "eu", "markets": "h2h", "bookmakers": "pinnacle"}),
+        ("E: +markets=h2h,totals",  {"apiKey": key, "regions": "eu", "markets": "h2h,totals"}),
+        ("F: sin regions",          {"apiKey": key, "markets": "h2h"}),
+        ("G: regions=us",           {"apiKey": key, "regions": "us", "markets": "h2h"}),
+        ("H: regions=uk",           {"apiKey": key, "regions": "uk", "markets": "h2h"}),
+    ]
+
+    lineas = [f"🔑 KEY len: {len(key)}", ""]
+
+    for nombre, params in tests:
+        try:
+            r = requests.get(f"{BASE}/sports/{LIGA}/odds", params=params, timeout=20)
+        except Exception as e:
+            lineas.append(f"[{nombre}] RED ERROR: {e}")
+            continue
+
+        if r.status_code == 200:
+            try:
+                data = r.json()
+                casas = ""
+                if data:
+                    casas = " · casas: " + str([b['key'] for b in data[0].get('bookmakers', [])][:8])
+                lineas.append(f"[{nombre}] ✅ 200 · {len(data)} partidos{casas}")
+            except:
+                lineas.append(f"[{nombre}] ✅ 200 · body: {r.text[:100]}")
+        else:
+            try: body = r.json()
+            except: body = r.text[:200]
+            lineas.append(f"[{nombre}] ❌ {r.status_code} · {body}")
+
+        await asyncio.sleep(0.3)
+
+    texto = "\n".join(lineas)
+    for i in range(0, len(texto), 4000):
+        await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
+
 def main():
     if not TELEGRAM_TOKEN:
         log("❌ Faltan tokens"); return
