@@ -5,7 +5,7 @@
 - Cuotas: The Odds API — SOLO Pinnacle, región EU
 - Datos: Football-Data.org
 - Wallet transaccional en Postgres
-- Depósitos por captura → grupo admin → aprobar/rechazar
+- Depósitos por captura → grupo admin → aprob/rechazar
 - Liquidación automática al finalizar partido
 - Soporte IA con contexto del usuario
 """
