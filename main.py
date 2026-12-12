@@ -2,8 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 🏆 MaxStats Casa de Apuestas — Beta 1.0
-- Menú: Apostar (país → liga → partido → mercado), Mi Dinero (dep/ret), Mis Apuestas, Ayuda IA
-- Cuotas: Matchbook Exchange API (con margen de casa)
+- Cuotas: The Odds API (casa ancla Pinnacle + margen de casa)
 - Datos: Football-Data.org
 - Wallet: transaccional en Postgres
 - Depósitos: captura → grupo admin → aprobar/rechazar
@@ -16,7 +15,6 @@ from io import BytesIO
 from datetime import datetime, date, timedelta
 from contextlib import contextmanager
 from decimal import Decimal
-import numpy as np
 import requests
 import psycopg2
 from psycopg2 import pool
@@ -24,9 +22,6 @@ from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                             MessageHandler, ContextTypes, ApplicationHandlerStop, filters)
-from matplotlib.figure import Figure
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.patches import Rectangle, FancyBboxPatch
 
 # IA (opcional)
 try:
@@ -34,6 +29,10 @@ try:
     GENAI_DISPONIBLE = True
 except ImportError:
     GENAI_DISPONIBLE = False
+
+# Módulo de cuotas
+from odds import (obtener_cuotas, cuota_con_margen, LIGAS_ODDS,
+                  _normalizar_nombre, _nombres_coinciden, CASA_MARGEN)
 
 # ============================================================================
 # CONFIG
@@ -46,12 +45,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GEMINI_KEY = os.getenv("GEMINI_KEY", "")
-
-# Matchbook
-MATCHBOOK_USER = os.getenv("MATCHBOOK_USER", "")
-MATCHBOOK_PASS = os.getenv("MATCHBOOK_PASS", "")
-MB_BASE = "https://api.matchbook.com/edge/rest"
-MB_MARGEN = 0.05  # 5% de margen de la casa
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 
 TARJETA = os.getenv("TARJETA", "0000 0000 0000 0000")
 NUM_VERIFICACION = os.getenv("NUM_VERIFICACION", "00000000")
@@ -61,20 +55,15 @@ RETIRO_MIN = float(os.getenv("RETIRO_MIN", "100"))
 APUESTA_MIN = float(os.getenv("APUESTA_MIN", "10"))
 APUESTA_MAX = float(os.getenv("APUESTA_MAX", "5000"))
 
-# Lista blanca opcional para beta cerrada (IDs separados por coma)
+# Beta cerrada (IDs separados por coma). Vacío = abierto.
 _beta_raw = os.getenv("BETA_WHITELIST", "")
 BETA_WHITELIST = {int(x) for x in _beta_raw.split(",") if x.strip().isdigit()}
 BETA_CERRADA = bool(BETA_WHITELIST)
 
 # Reglas
-RHO_DC = -0.13
 VERIFICAR_INTERVALO_MIN = 5
 TTL_FIXTURES = 1800
-TTL_TEAM_MATCHES = 7200
-TTL_STANDINGS = 7200
-TTL_H2H = 86400
 TTL_ESTADO_PARTIDO = 60
-TTL_CUOTAS_MB = 300
 
 BASE = "https://api.football-data.org/v4"
 HEADERS_FD = {"X-Auth-Token": FD_KEY}
@@ -89,11 +78,6 @@ def esc(t):
     if t is None: return ""
     return str(t).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
 def code(t): return f"<code>{t}</code>"
-
-
-def poisson_pmf(k, lam):
-    if lam <= 0: return 1.0 if k == 0 else 0.0
-    return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
 def ajustar_fecha_mostrar(utc_iso):
@@ -111,14 +95,24 @@ def ajustar_fecha_iso(utc_iso):
     except: return "?"
 
 
+MERCADO_LABEL = {
+    "1X2": "⚽ Resultado final",
+    "GOLES_15": "⚽ Over/Under 1.5",
+    "GOLES_25": "⚽ Over/Under 2.5",
+    "GOLES_35": "⚽ Over/Under 3.5",
+    "BTTS": "🥅 Ambos marcan",
+    "DOBLE": "🔀 Doble oportunidad",
+    "DNB": "💰 Draw No Bet",
+}
+
+
 # ============================================================================
-# IA / LLM
+# IA
 # ============================================================================
 def init_llm():
     global _llm_model
     if not GEMINI_KEY or not GENAI_DISPONIBLE:
-        log("⚠️ IA no configurada")
-        return
+        log("⚠️ IA no configurada"); return
     try:
         genai.configure(api_key=GEMINI_KEY)
     except Exception as e:
@@ -210,7 +204,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS apuestas_casa (
             id SERIAL PRIMARY KEY,
             user_id BIGINT NOT NULL, username TEXT,
-            match_id INTEGER, event_id_matchbook TEXT,
+            match_id INTEGER, casa_ancla TEXT,
             liga TEXT, liga_nombre TEXT,
             local TEXT, visitante TEXT, fecha TEXT,
             mercado TEXT, seleccion TEXT,
@@ -225,27 +219,24 @@ def init_db():
             pais TEXT,
             competicion_fd_id TEXT,
             competicion_nombre TEXT,
-            matchbook_tag TEXT,
             activa BOOLEAN DEFAULT TRUE,
             orden INTEGER DEFAULT 0);
         """)
-
-        # Seed de competiciones
         cur.execute("SELECT COUNT(*) FROM competiciones_pais")
         if cur.fetchone()[0] == 0:
             seed = [
-                ('🇪🇸 España', '2014', 'La Liga', 'SPAIN_LA_LIGA', 1),
-                ('🇬🇧 Inglaterra', '2021', 'Premier League', 'ENGLAND_PREMIER_LEAGUE', 2),
-                ('🇮🇹 Italia', '2019', 'Serie A', 'ITALY_SERIE_A', 3),
-                ('🇩🇪 Alemania', '2002', 'Bundesliga', 'GERMANY_BUNDESLIGA', 4),
-                ('🇫🇷 Francia', '2015', 'Ligue 1', 'FRANCE_LIGUE_1', 5),
-                ('🇵🇹 Portugal', '2017', 'Primeira Liga', 'PORTUGAL_PRIMEIRA_LIGA', 6),
-                ('🇳🇱 Holanda', '2003', 'Eredivisie', 'NETHERLANDS_EREDIVISIE', 7),
+                ('🇪🇸 España', '2014', 'La Liga', 1),
+                ('🇬🇧 Inglaterra', '2021', 'Premier League', 2),
+                ('🇮🇹 Italia', '2019', 'Serie A', 3),
+                ('🇩🇪 Alemania', '2002', 'Bundesliga', 4),
+                ('🇫🇷 Francia', '2015', 'Ligue 1', 5),
+                ('🇵🇹 Portugal', '2017', 'Primeira Liga', 6),
+                ('🇳🇱 Holanda', '2003', 'Eredivisie', 7),
             ]
             for s in seed:
                 cur.execute("""INSERT INTO competiciones_pais
-                    (pais, competicion_fd_id, competicion_nombre, matchbook_tag, orden)
-                    VALUES (%s,%s,%s,%s,%s)""", s)
+                    (pais, competicion_fd_id, competicion_nombre, orden)
+                    VALUES (%s,%s,%s,%s)""", s)
     log("✅ Tablas verificadas")
 
 
@@ -280,9 +271,11 @@ TEXTO_TERMINOS = (
     "👋 Hola, soy <b>Max</b>.\n\n"
     "Esta es una <b>beta cerrada</b> de la casa de apuestas MaxStats.\n\n"
     "📊 <b>1. Cómo funciona</b>\n"
-    "Cuotas reales de Matchbook Exchange + margen del 5%. Apuestas Full Match (90 min).\n\n"
+    "Cuotas reales de casas de apuestas (The Odds API) + margen del 5%. "
+    "Apuestas Full Match (90 min).\n\n"
     "💵 <b>2. Dinero</b>\n"
-    "Depósitos por transferencia, aprobados manualmente por un admin. Retiros igual.\n\n"
+    "Depósitos por transferencia, aprobados manualmente por un admin. "
+    "Retiros igual.\n\n"
     "⚠️ <b>3. Riesgo real</b>\n"
     "Las apuestas conllevan riesgo. Apuesta solo lo que puedas perder.\n\n"
     "🚫 <b>4. Beta cerrada</b>\n"
@@ -292,70 +285,6 @@ TEXTO_TERMINOS = (
     "━━━━━━━━━━━━━━━━━━━━\n\n"
     "✅ Si aceptas, pulsa el botón."
 )
-
-
-# ============================================================================
-# NORMALIZACIÓN NOMBRES EQUIPOS
-# ============================================================================
-ALIASES = {
-    'man utd': 'manchester united', 'man united': 'manchester united',
-    'manchester utd': 'manchester united', 'man city': 'manchester city',
-    'newcastle': 'newcastle united', 'newcastle utd': 'newcastle united',
-    'spurs': 'tottenham hotspur', 'tottenham': 'tottenham hotspur',
-    'wolves': 'wolverhampton', 'west ham': 'west ham united',
-    'brighton': 'brighton hove albion',
-    'nottingham': 'nottingham forest', 'nottm forest': 'nottingham forest',
-    'barca': 'barcelona', 'barça': 'barcelona',
-    'atletico': 'atletico madrid', 'atleti': 'atletico madrid',
-    'betis': 'real betis', 'athletic': 'athletic bilbao', 'sociedad': 'real sociedad',
-    'inter': 'inter milan', 'internazionale': 'inter milan', 'inter de milan': 'inter milan',
-    'milan': 'ac milan', 'juve': 'juventus',
-    'bayern': 'bayern munich', 'bayern munchen': 'bayern munich',
-    'dortmund': 'borussia dortmund', 'bvb': 'borussia dortmund',
-    'leverkusen': 'bayer leverkusen',
-    'gladbach': 'borussia monchengladbach', 'monchengladbach': 'borussia monchengladbach',
-    'frankfurt': 'eintracht frankfurt', 'wolfsburg': 'vfl wolfsburg', 'stuttgart': 'vfb stuttgart',
-    'psg': 'paris saint germain', 'paris sg': 'paris saint germain',
-    'marseille': 'olympique marseille', 'om': 'olympique marseille',
-    'lyon': 'olympique lyonnais', 'ol': 'olympique lyonnais', 'monaco': 'as monaco',
-    'sporting': 'sporting cp', 'sporting lisboa': 'sporting cp',
-    'porto': 'fc porto', 'benfica': 'sl benfica', 'braga': 'sc braga',
-    'psv': 'psv eindhoven',
-}
-
-
-def _strip_accents(s):
-    return ''.join(c for c in unicodedata.normalize('NFD', s)
-                   if unicodedata.category(c) != 'Mn')
-
-
-def _normalizar_nombre(s):
-    if not s: return ""
-    s = _strip_accents(s).lower().strip()
-    for ch in ['.', ',', "'", '’', '·', '/']:
-        s = s.replace(ch, ' ')
-    s = ' '.join(s.split())
-    for prefix in ['fc ', 'cf ', 'sc ', 'as ', 'ac ', 'ss ', 'ssc ',
-                   'ud ', 'cd ', 'rc ', 'rcd ']:
-        if s.startswith(prefix):
-            s = s[len(prefix):]; break
-    for suffix in [' fc', ' cf', ' sc', ' afc', ' ac', ' fk', ' bk']:
-        if s.endswith(suffix):
-            s = s[:-len(suffix)]; break
-    s = s.strip()
-    if s in ALIASES: s = ALIASES[s]
-    return s
-
-
-def _nombres_coinciden(a, b):
-    if not a or not b: return False
-    if a == b: return True
-    if len(a) >= 4 and a in b: return True
-    if len(b) >= 4 and b in a: return True
-    wa, wb = a.split(), b.split()
-    if len(wa) >= 2 and len(wb) >= 2 and wa[0] == wb[0] and wa[-1] == wb[-1]:
-        return True
-    return False
 
 
 # ============================================================================
@@ -378,7 +307,7 @@ def cache_set(key, data):
 
 
 # ============================================================================
-# WALLET — transacciones atómicas
+# WALLET
 # ============================================================================
 def get_o_crear_usuario(user_id, username=None, first_name=None):
     with get_conn() as conn:
@@ -410,19 +339,12 @@ def _lock_user(conn, user_id):
 
 
 def aplicar_transaccion(user_id, tipo, monto, referencia=None, metadata=None):
-    """
-    Aplica una transacción atómica con lock.
-    tipo: deposito | retiro | stake | ganancia | reembolso
-    Devuelve (ok, balance_nuevo, error).
-    """
     monto = Decimal(str(monto)).quantize(Decimal("0.01"))
     if monto <= 0:
         return False, None, "Monto inválido"
-
     with get_conn() as conn:
         cur = conn.cursor()
         antes = _lock_user(conn, user_id)
-
         if tipo in ("deposito", "ganancia", "reembolso"):
             despues = antes + monto
         elif tipo in ("retiro", "stake"):
@@ -463,139 +385,6 @@ def historial_transacciones(user_id, limite=15):
             FROM transacciones WHERE user_id=%s ORDER BY id DESC LIMIT %s""",
             (user_id, limite))
         return cur.fetchall()
-
-
-# ============================================================================
-# MATCHBOOK API
-# ============================================================================
-_session = {"token": None, "ts": 0}
-SESSION_TTL = 60 * 60 * 8
-
-
-def _mb_login():
-    if not MATCHBOOK_USER or not MATCHBOOK_PASS:
-        raise Exception("Faltan MATCHBOOK_USER/PASS")
-    r = requests.post(
-        f"{MB_BASE}/security/session",
-        json={"username": MATCHBOOK_USER, "password": MATCHBOOK_PASS},
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
-        timeout=20,
-    )
-    if r.status_code not in (200, 201):
-        raise Exception(f"Matchbook login {r.status_code}: {r.text[:200]}")
-    tok = r.cookies.get("session-token") or r.headers.get("session-token")
-    if not tok:
-        try: tok = r.json().get("session-token")
-        except: pass
-    if not tok:
-        raise Exception("Matchbook: no session-token")
-    _session["token"] = tok
-    _session["ts"] = time.time()
-    log("🔑 Matchbook login OK")
-    return tok
-
-
-def _mb_headers():
-    if not _session["token"] or time.time() - _session["ts"] > SESSION_TTL:
-        _mb_login()
-    return {"session-token": _session["token"], "Accept": "application/json"}
-
-
-def _mb_get(path, params=None):
-    url = f"{MB_BASE}{path}"
-    r = requests.get(url, headers=_mb_headers(), params=params, timeout=20)
-    if r.status_code == 401:
-        _mb_login()
-        r = requests.get(url, headers=_mb_headers(), params=params, timeout=20)
-    if r.status_code != 200:
-        raise Exception(f"Matchbook GET {path} → {r.status_code}")
-    return r.json()
-
-
-def mb_listar_eventos(tag=None, sport_id=1, limite=50):
-    if not MATCHBOOK_USER: return []
-    params = {"sport-ids": sport_id, "per-page": limite}
-    if tag: params["tag"] = tag
-    try:
-        data = _mb_get("/events", params=params)
-    except Exception as e:
-        log(f"⚠️ MB listar: {e}"); return []
-    eventos = []
-    for ev in data.get("events", []):
-        eventos.append({
-            "id": ev.get("id"),
-            "name": ev.get("name"),
-            "start": ev.get("start"),
-            "tag": (ev.get("tag") or {}).get("name"),
-            "category_id": ev.get("category-id"),
-            "status": ev.get("status"),
-        })
-    return eventos
-
-
-def mb_mercados_evento(event_id):
-    if not MATCHBOOK_USER: return []
-    key = f"mb_markets_{event_id}"
-    cached = cache_get(key, TTL_CUOTAS_MB)
-    if cached is not None: return cached
-    try:
-        data = _mb_get(f"/events/{event_id}/markets",
-                       params={"include-prices": "true", "price-mode": "expanded"})
-    except Exception as e:
-        log(f"⚠️ MB markets {event_id}: {e}"); return []
-    mercados = []
-    for m in data.get("markets", []):
-        if m.get("status") not in ("OPEN", "SUSPENDED"): continue
-        runners = []
-        for r in m.get("runners", []):
-            precio = None
-            for p in r.get("prices", []):
-                if p.get("price-type") == "BACK":
-                    precio = p.get("price"); break
-            if precio:
-                runners.append({
-                    "id": r.get("id"),
-                    "name": r.get("name"),
-                    "back": float(precio),
-                    "status": r.get("status"),
-                })
-        if len(runners) >= 2:
-            mercados.append({
-                "id": m.get("id"),
-                "name": m.get("name"),
-                "runners": runners,
-                "status": m.get("status"),
-            })
-    cache_set(key, mercados)
-    return mercados
-
-
-def cuota_con_margen(back_price, margen=MB_MARGEN):
-    if not back_price or back_price <= 1: return None
-    return round(back_price * (1 - margen), 2)
-
-
-def normalizar_mercado_mb(nombre):
-    n = (nombre or "").lower()
-    if "match odds" in n or "moneyline" in n or "1x2" in n: return "1X2"
-    if "over/under" in n and "2.5" in n: return "GOLES_25"
-    if "over/under" in n and "1.5" in n: return "GOLES_15"
-    if "over/under" in n and "3.5" in n: return "GOLES_35"
-    if "both teams" in n or "btts" in n: return "BTTS"
-    if "double chance" in n: return "DOBLE"
-    if "draw no bet" in n: return "DNB"
-    return None
-
-
-MERCADO_LABEL = {
-    "1X2": "⚽ Resultado final",
-    "GOLES_15": "⚽ Over/Under 1.5",
-    "GOLES_25": "⚽ Over/Under 2.5",
-    "GOLES_35": "⚽ Over/Under 3.5",
-    "BTTS": "🥅 Ambos marcan",
-    "DOBLE": "🔀 Doble oportunidad",
-    "DNB": "💰 Draw No Bet",
-}
 
 
 # ============================================================================
@@ -684,14 +473,12 @@ def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
 # ============================================================================
 # ESTADO TEMPORAL DE FLUJOS
 # ============================================================================
-STATE = {}          # flujos de apuesta / navegación
-FLOW = {}           # flujos de depósito/retiro (paso intermedio)
-
+STATE = {}
+FLOW = {}
 
 def st(uid):
     if uid not in STATE: STATE[uid] = {}
     return STATE[uid]
-
 
 def fl(uid):
     if uid not in FLOW: FLOW[uid] = {}
@@ -705,7 +492,6 @@ async def auth_middleware(update, context):
     user = update.effective_user
     if not user: raise ApplicationHandlerStop
 
-    # Beta cerrada
     if BETA_CERRADA and user.id not in BETA_WHITELIST and user.id != ADMIN_ID:
         if update.message:
             await update.message.reply_text(
@@ -748,7 +534,7 @@ async def enviar_terminos(update, context):
 
 
 # ============================================================================
-# MENÚ PRINCIPAL
+# MENÚ
 # ============================================================================
 def _menu_kb(user_id):
     return [
@@ -763,13 +549,13 @@ async def cmd_start(update, context):
     user = update.effective_user
     get_o_crear_usuario(user.id, user.username, user.first_name)
     balance, bloqueado = get_balance(user.id)
-
-    texto = (f"🏠 <b>Menú Principal</b>\n"
-             f"━━━━━━━━━━━━━━━━━━━━\n"
-             f"💼 Saldo: <b>{float(balance):.2f} CUP</b>\n\n"
-             f"¿Qué quieres hacer?")
-    await update.message.reply_text(texto, parse_mode="HTML",
-                                     reply_markup=InlineKeyboardMarkup(_menu_kb(user.id)))
+    await update.message.reply_text(
+        f"🏠 <b>Menú Principal</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💼 Saldo: <b>{float(balance):.2f} CUP</b>\n\n"
+        f"¿Qué quieres hacer?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(_menu_kb(user.id)))
 
 
 async def cmd_menu(update, context):
@@ -813,7 +599,7 @@ async def cmd_terminos(update, context):
 
 
 # ============================================================================
-# FLUJO APOSTAR: PAÍS → LIGA → PARTIDO → MERCADO → SELECCIÓN → STAKE
+# FLUJO APOSTAR
 # ============================================================================
 async def bet_paises_cb(update, context):
     q = update.callback_query; await q.answer()
@@ -822,20 +608,16 @@ async def bet_paises_cb(update, context):
         cur.execute("""SELECT pais, MIN(id) FROM competiciones_pais
             WHERE activa=TRUE GROUP BY pais ORDER BY MIN(orden)""")
         paises = cur.fetchall()
-
     if not paises:
         await q.edit_message_text("⚠️ No hay competiciones configuradas.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="menu:main")]]))
         return
-
     kb = []
     for pais, _ in paises:
         kb.append([InlineKeyboardButton(pais, callback_data=f"bet:pais:{pais}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
-    await q.edit_message_text(
-        "⚽ <b>Apostar</b>\n\n"
-        "🌍 Elige un país:",
+    await q.edit_message_text("⚽ <b>Apostar</b>\n\n🌍 Elige un país:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -848,13 +630,11 @@ async def bet_pais_cb(update, context):
             FROM competiciones_pais WHERE pais=%s AND activa=TRUE ORDER BY orden""",
             (pais,))
         ligas = cur.fetchall()
-
     kb = []
     for cid, nombre in ligas:
         kb.append([InlineKeyboardButton(f"🏆 {nombre}", callback_data=f"bet:liga:{cid}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
-    await q.edit_message_text(
-        f"⚽ <b>{esc(pais)}</b>\n\nElige una liga:",
+    await q.edit_message_text(f"⚽ <b>{esc(pais)}</b>\n\nElige una liga:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -866,21 +646,21 @@ async def bet_liga_cb(update, context):
 
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT competicion_nombre, matchbook_tag
-            FROM competiciones_pais WHERE competicion_fd_id=%s""", (cid,))
+        cur.execute("""SELECT competicion_nombre FROM competiciones_pais
+            WHERE competicion_fd_id=%s""", (cid,))
         row = cur.fetchone()
     if not row:
-        await q.edit_message_text("❌ Liga no encontrada.",
-            parse_mode="HTML",
+        await q.edit_message_text("❌ Liga no encontrada.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
-    nombre_liga, mb_tag = row
+    nombre_liga = row[0]
 
     try:
         partidos, origen = await asyncio.to_thread(get_partidos_por_jornada, cid, 15)
     except Exception as e:
         await q.edit_message_text(f"❌ {esc(str(e))}", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]])); return
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
+        return
 
     if not partidos:
         await q.edit_message_text(f"📭 No hay partidos disponibles ({esc(origen)}).",
@@ -894,7 +674,7 @@ async def bet_liga_cb(update, context):
             "away": m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?'),
             "utc": m['utcDate'],
             "liga": nombre_liga,
-            "mb_tag": mb_tag,
+            "fd_cid": cid,
         } for m in partidos
     }
 
@@ -916,82 +696,87 @@ async def bet_match_cb(update, context):
     partidos = st(q.from_user.id).get("partidos", {})
     info_m = partidos.get(mid)
     if not info_m:
-        await q.edit_message_text("❌ Partido no encontrado.",
-            parse_mode="HTML",
+        await q.edit_message_text("❌ Partido no encontrado.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
 
-    await q.edit_message_text("⏳ Buscando cuotas en Matchbook...", parse_mode="HTML")
+    await q.edit_message_text("⏳ Buscando cuotas reales...", parse_mode="HTML")
 
-    # Buscar evento Matchbook que coincida
-    mb_event = await _encontrar_evento_matchbook(info_m["home"], info_m["away"], info_m["mb_tag"])
-    if not mb_event:
+    cuotas_data = await asyncio.to_thread(
+        obtener_cuotas, info_m["fd_cid"], info_m["home"], info_m["away"],
+        cache_get, cache_set)
+
+    if not cuotas_data:
         await q.edit_message_text(
-            f"⚠️ No encontré este partido en Matchbook.\n\n"
+            f"⚠️ No hay cuotas disponibles para:\n\n"
             f"<b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n\n"
-            f"Prueba otro partido o espera unos minutos (las cuotas abren más cerca del inicio).",
+            f"Puede que el partido esté muy lejos o no esté cubierto aún. "
+            f"Prueba otro o espera unas horas.",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"bet:liga")]]))
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"bet:liga:{info_m['fd_cid']}")]]))
         return
 
-    mercados_raw = await asyncio.to_thread(mb_mercados_evento, mb_event["id"])
-    if not mercados_raw:
-        await q.edit_message_text("⚠️ Sin mercados disponibles aún.",
-            parse_mode="HTML",
+    cuotas = cuotas_data["cuotas"]
+    casa_ancla = cuotas_data["casa_ancla"]
+
+    mercados = {}
+    if all(k in cuotas for k in ("1", "X", "2")):
+        mercados["1X2"] = {"runners": [
+            {"id": "LOCAL", "name": info_m["home"], "cuota": cuotas["1"]},
+            {"id": "EMPATE", "name": "Empate", "cuota": cuotas["X"]},
+            {"id": "VISITANTE", "name": info_m["away"], "cuota": cuotas["2"]},
+        ]}
+    if "over_15" in cuotas and "under_15" in cuotas:
+        mercados["GOLES_15"] = {"runners": [
+            {"id": "OVER", "name": "Over 1.5", "cuota": cuotas["over_15"]},
+            {"id": "UNDER", "name": "Under 1.5", "cuota": cuotas["under_15"]},
+        ]}
+    if "over_25" in cuotas and "under_25" in cuotas:
+        mercados["GOLES_25"] = {"runners": [
+            {"id": "OVER", "name": "Over 2.5", "cuota": cuotas["over_25"]},
+            {"id": "UNDER", "name": "Under 2.5", "cuota": cuotas["under_25"]},
+        ]}
+    if "over_35" in cuotas and "under_35" in cuotas:
+        mercados["GOLES_35"] = {"runners": [
+            {"id": "OVER", "name": "Over 3.5", "cuota": cuotas["over_35"]},
+            {"id": "UNDER", "name": "Under 3.5", "cuota": cuotas["under_35"]},
+        ]}
+    if "btts_si" in cuotas and "btts_no" in cuotas:
+        mercados["BTTS"] = {"runners": [
+            {"id": "SI", "name": "Sí", "cuota": cuotas["btts_si"]},
+            {"id": "NO", "name": "No", "cuota": cuotas["btts_no"]},
+        ]}
+
+    if not mercados:
+        await q.edit_message_text("⚠️ Sin mercados compatibles.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
 
-    # Guardar en state
     st(q.from_user.id)["match_actual"] = {
         "match_id": int(mid),
-        "mb_event_id": mb_event["id"],
         "home": info_m["home"],
         "away": info_m["away"],
         "liga": info_m["liga"],
-        "mb_tag": info_m["mb_tag"],
         "fecha": ajustar_fecha_mostrar(info_m["utc"]),
+        "casa_ancla": casa_ancla,
     }
-    st(q.from_user.id)["mercados"] = {}
-    for m in mercados_raw:
-        tipo = normalizar_mercado_mb(m["name"])
-        if tipo and tipo not in st(q.from_user.id)["mercados"]:
-            st(q.from_user.id)["mercados"][tipo] = m
-
-    if not st(q.from_user.id)["mercados"]:
-        await q.edit_message_text(
-            "⚠️ No hay mercados compatibles.\n\n"
-            "Matchbook aún no ha abierto 1X2 / goles para este partido.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
-        return
+    st(q.from_user.id)["mercados"] = mercados
 
     kb = []
-    for tipo, m in st(q.from_user.id)["mercados"].items():
-        label = MERCADO_LABEL.get(tipo, m["name"])
-        kb.append([InlineKeyboardButton(label, callback_data=f"bet:mkt:{tipo}")])
+    for tipo in mercados:
+        kb.append([InlineKeyboardButton(MERCADO_LABEL.get(tipo, tipo), callback_data=f"bet:mkt:{tipo}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
+
     await q.edit_message_text(
         f"🎯 <b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n"
-        f"📅 {ajustar_fecha_mostrar(info_m['utc'])}\n\n"
+        f"📅 {ajustar_fecha_mostrar(info_m['utc'])}\n"
+        f"🏦 Casa ancla: <i>{esc(casa_ancla)}</i> (+{CASA_MARGEN*100:.0f}% margen)\n\n"
         f"Elige un mercado:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
-async def _encontrar_evento_matchbook(home, away, tag):
-    """Busca evento Matchbook que coincida con los nombres."""
-    try:
-        eventos = await asyncio.to_thread(mb_listar_eventos, tag=tag, limite=80)
-    except: return None
-    hn, an = _normalizar_nombre(home), _normalizar_nombre(away)
-    for ev in eventos:
-        name = ev.get("name", "")
-        # Formato típico: "Real Madrid v Barcelona" o "Real Madrid - Barcelona"
-        parts = re.split(r"\s+(?:v|vs|-)\s+", name)
-        if len(parts) != 2: continue
-        eh, ea = _normalizar_nombre(parts[0]), _normalizar_nombre(parts[1])
-        if _nombres_coinciden(hn, eh) and _nombres_coinciden(an, ea):
-            return ev
-    return None
+def _trunc_label(s, n=22):
+    return s if len(s) <= n else s[:n-1] + "…"
 
 
 async def bet_mkt_cb(update, context):
@@ -1001,34 +786,24 @@ async def bet_mkt_cb(update, context):
     match_info = st(q.from_user.id).get("match_actual")
     if not mercados or not match_info:
         await q.edit_message_text("❌ Sesión expirada.", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]])); return
-
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]]))
+        return
     m = mercados.get(tipo)
     if not m:
-        await q.edit_message_text("❌ Mercado no disponible.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]])); return
-
+        await q.edit_message_text("❌ Mercado no disponible.", parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
+        return
     st(q.from_user.id)["mercado_actual"] = tipo
-    runners = m["runners"]
-
     kb = []
-    for r in runners[:8]:
-        cuota = cuota_con_margen(r["back"])
-        if not cuota: continue
-        label = f"{_trunc_label(r['name'], 22)} @ {cuota:.2f}"
-        # Codificar runner_id como callback
+    for r in m["runners"]:
+        label = f"{_trunc_label(r['name'], 20)} @ {r['cuota']:.2f}"
         kb.append([InlineKeyboardButton(label, callback_data=f"bet:sel:{r['id']}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
     await q.edit_message_text(
-        f"📊 <b>{esc(MERCADO_LABEL.get(tipo, m['name']))}</b>\n\n"
+        f"📊 <b>{esc(MERCADO_LABEL.get(tipo, tipo))}</b>\n\n"
         f"{esc(match_info['home'])} vs {esc(match_info['away'])}\n\n"
         f"Elige una selección:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-
-
-def _trunc_label(s, n=22):
-    return s if len(s) <= n else s[:n-1] + "…"
 
 
 async def bet_sel_cb(update, context):
@@ -1038,26 +813,17 @@ async def bet_sel_cb(update, context):
     match_info = st(q.from_user.id).get("match_actual")
     mercados = st(q.from_user.id).get("mercados", {})
     if not tipo or not match_info: return
-
     m = mercados.get(tipo)
     if not m: return
-    runner = next((r for r in m["runners"] if str(r["id"]) == runner_id), None)
+    runner = next((r for r in m["runners"] if r["id"] == runner_id), None)
     if not runner: return
-
-    cuota = cuota_con_margen(runner["back"])
-    if not cuota:
-        await q.answer("Cuota no disponible", show_alert=True); return
-
+    cuota = runner["cuota"]
     st(q.from_user.id)["seleccion_pendiente"] = {
-        "mercado": tipo,
-        "seleccion": runner["name"],
-        "runner_id": runner_id,
-        "cuota": cuota,
+        "mercado": tipo, "seleccion": runner["name"],
+        "runner_id": runner_id, "cuota": cuota,
     }
-
     balance, _ = get_balance(q.from_user.id)
     fl(q.from_user.id)["paso"] = "stake"
-
     await q.edit_message_text(
         f"🎯 <b>Confirma tu apuesta</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -1147,7 +913,6 @@ async def bets_list_cb(update, context):
             FROM apuestas_casa WHERE user_id=%s ORDER BY id DESC LIMIT 15""",
             (q.from_user.id,))
         rows = cur.fetchall()
-
     if not rows:
         await q.edit_message_text(
             "📊 Aún no tienes apuestas.\n\n⚽ Empieza con <b>Apostar</b>.",
@@ -1156,19 +921,16 @@ async def bets_list_cb(update, context):
                 [InlineKeyboardButton("⚽ Apostar", callback_data="bet:paises")],
                 [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]))
         return
-
     txt = "📊 <b>Mis Apuestas</b>\n━━━━━━━━━━━━━━━━━━━━\n"
     emoji = {"pendiente": "⏳", "ganada": "✅", "perdida": "❌", "anulada": "↩️"}
     for (bid, loc, vis, mkt, sel, cuota, stake, gan_pot, estado, fecha, rr) in rows:
         e = emoji.get(estado, "•")
         lbl_m = MERCADO_LABEL.get(mkt, mkt)
-        sub = f"{esc(loc)} vs {esc(vis)}"
-        txt += (f"\n{e} <b>#{bid}</b> · {sub}\n"
+        txt += (f"\n{e} <b>#{bid}</b> · {esc(loc)} vs {esc(vis)}\n"
                 f"   {esc(lbl_m)} → {esc(sel)} @ {float(cuota):.2f}\n"
                 f"   Stake: {float(stake):.2f} · "
                 f"{'Ganancia: ' + format(float(gan_pot), '.2f') if estado == 'pendiente' else ('Resultado: ' + (rr or '?'))}\n"
                 f"   Estado: <b>{estado.upper()}</b>\n")
-
     await q.edit_message_text(txt, parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⚽ Nueva", callback_data="bet:paises")],
@@ -1197,16 +959,15 @@ FUNCIONALIDADES:
 - Apostar: menú → país → liga → partido → mercado → selección → stake.
 - Mi Dinero → Depositar (transferencia + captura al grupo admin) / Retirar.
 - Mis Apuestas: historial y estado en vivo.
-- Cuotas: Matchbook Exchange con margen del 5%.
+- Cuotas: casas reales vía The Odds API con margen del {MARGEN:.0f}%.
 
 REGLAS:
 - Depósito mínimo: {DEP_MIN:.0f} CUP. Retiro mínimo: {RET_MIN:.0f} CUP.
 - Depósitos se aprueban manualmente por un admin (5–30 min).
 - Apuestas se liquidan automáticamente al finalizar el partido (90 min).
-- Mercados: 1X2, Over/Under 1.5/2.5/3.5, BTTS, Doble Oportunidad, DNB.
+- Mercados: 1X2, Over/Under 1.5/2.5/3.5, BTTS.
 - No prometas ganancias. No inventes cuotas.
-- Si el usuario pide algo que no puedes hacer (cancelar apuesta ya hecha,
-  cambiar cuota, forzar retiro), dile que contacte a soporte humano.
+- Si el usuario pide algo que no puedes hacer, dile que contacte a soporte humano.
 - Sé breve (máx 80 palabras), amable, en español.
 
 CONTEXTO DEL USUARIO:
@@ -1217,11 +978,10 @@ CONTEXTO DEL USUARIO:
 
 
 async def responder_consulta(update, context):
-    """Respuesta libre con IA. Solo si NO es comando y NO está en flujo."""
     user = update.effective_user
     texto = (update.message.text or "").strip()
     if not texto or texto.startswith("/"): return
-    if fl(user.id).get("paso"): return  # está en un flujo, no interferir
+    if fl(user.id).get("paso"): return
 
     balance, _ = get_balance(user.id)
     with get_conn() as conn:
@@ -1235,6 +995,7 @@ async def responder_consulta(update, context):
         return
 
     prompt = SYSTEM_PROMPT.format(
+        MARGEN=CASA_MARGEN * 100,
         DEP_MIN=DEPOSITO_MIN, RET_MIN=RETIRO_MIN,
         USER_ID=user.id, SALDO=float(balance), PENDIENTES=pendientes,
     ) + f"\n\nUSUARIO PREGUNTA: {texto}"
@@ -1250,7 +1011,7 @@ async def responder_consulta(update, context):
 
 
 # ============================================================================
-# HANDLERS DE TEXTO PARA FLUJOS (monto depósito / retiro / stake)
+# HANDLERS DE TEXTO (montos y flujos)
 # ============================================================================
 async def flow_text_handler(update, context):
     user = update.effective_user
@@ -1264,14 +1025,11 @@ async def flow_text_handler(update, context):
         await update.message.reply_text("❌ Envía un número válido.")
         return
 
-    # --- DEPÓSITO: monto → pedir captura ---
     if paso == "deposito_monto":
         if monto < DEPOSITO_MIN:
-            await update.message.reply_text(f"❌ Mínimo {DEPOSITO_MIN:.0f} CUP.")
-            return
+            await update.message.reply_text(f"❌ Mínimo {DEPOSITO_MIN:.0f} CUP."); return
         if monto > DEPOSITO_MAX:
-            await update.message.reply_text(f"❌ Máximo {DEPOSITO_MAX:.0f} CUP.")
-            return
+            await update.message.reply_text(f"❌ Máximo {DEPOSITO_MAX:.0f} CUP."); return
         fl(user.id)["paso"] = "deposito_captura"
         fl(user.id)["monto"] = monto
         await update.message.reply_text(
@@ -1283,20 +1041,18 @@ async def flow_text_handler(update, context):
             parse_mode="HTML")
         return
 
-    # --- RETIRO: monto → pedir datos de cobro ---
     if paso == "retiro_monto":
         bal = fl(user.id).get("balance_retiro", 0)
         if monto < RETIRO_MIN:
-            await update.message.reply_text(f"❌ Mínimo {RETIRO_MIN:.0f} CUP.")
-            return
+            await update.message.reply_text(f"❌ Mínimo {RETIRO_MIN:.0f} CUP."); return
         if monto > bal:
-            await update.message.reply_text(f"❌ Saldo insuficiente ({bal:.2f} CUP).")
-            return
+            await update.message.reply_text(f"❌ Saldo insuficiente ({bal:.2f} CUP)."); return
         fl(user.id)["paso"] = "retiro_datos"
         fl(user.id)["monto"] = monto
         await update.message.reply_text(
             f"✅ Monto: <b>{monto:.2f} CUP</b>\n\n"
-            f"Ahora envía <b>cómo quieres recibir el dinero</b> (tarjeta, teléfono, etc.)\n\n"
+            f"Ahora envía <b>cómo quieres recibir el dinero</b> "
+            f"(tarjeta, teléfono, etc.)\n\n"
             f"Ej: <code>Tarjeta 9225 **** **** 1234</code>",
             parse_mode="HTML")
         return
@@ -1316,7 +1072,6 @@ async def flow_text_handler(update, context):
                  InlineKeyboardButton("❌ Cancelar", callback_data="money:main")]]))
         return
 
-    # --- STAKE de apuesta ---
     if paso == "stake":
         sel_p = st(user.id).get("seleccion_pendiente")
         match_info = st(user.id).get("match_actual")
@@ -1325,45 +1080,41 @@ async def flow_text_handler(update, context):
             await update.message.reply_text("❌ Sesión expirada.")
             return
         if monto < APUESTA_MIN:
-            await update.message.reply_text(f"❌ Mínimo {APUESTA_MIN:.0f} CUP.")
-            return
+            await update.message.reply_text(f"❌ Mínimo {APUESTA_MIN:.0f} CUP."); return
         if monto > APUESTA_MAX:
-            await update.message.reply_text(f"❌ Máximo {APUESTA_MAX:.0f} CUP.")
-            return
+            await update.message.reply_text(f"❌ Máximo {APUESTA_MAX:.0f} CUP."); return
 
         balance, _ = get_balance(user.id)
         if Decimal(str(monto)) > balance:
-            await update.message.reply_text(f"❌ Saldo insuficiente ({float(balance):.2f} CUP).")
-            return
+            await update.message.reply_text(f"❌ Saldo insuficiente ({float(balance):.2f} CUP)."); return
 
-        # Descontar stake y guardar apuesta
         ok, nuevo_balance, err = aplicar_transaccion(
             user.id, "stake", monto,
-            referencia=f"apuesta_pendiente",
+            referencia="apuesta_pendiente",
             metadata={"mercado": sel_p["mercado"], "seleccion": sel_p["seleccion"],
                       "cuota": sel_p["cuota"], "match_id": match_info["match_id"]})
         if not ok:
-            await update.message.reply_text(f"❌ {err}")
-            return
+            await update.message.reply_text(f"❌ {err}"); return
 
         ganancia_pot = round(monto * sel_p["cuota"], 2)
         with get_conn() as conn:
             cur = conn.cursor()
             cur.execute("""INSERT INTO apuestas_casa
-                (user_id, username, match_id, event_id_matchbook, liga, liga_nombre,
+                (user_id, username, match_id, casa_ancla, liga, liga_nombre,
                  local, visitante, fecha, mercado, seleccion, cuota, stake,
                  ganancia_potencial, estado, creado_en)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pendiente',%s) RETURNING id""",
-                (user.id, user.username, match_info["match_id"], match_info["mb_event_id"],
-                 match_info["mb_tag"], match_info["liga"], match_info["home"], match_info["away"],
+                (user.id, user.username, match_info["match_id"],
+                 match_info.get("casa_ancla"), match_info["liga"], match_info["liga"],
+                 match_info["home"], match_info["away"],
                  match_info["fecha"], sel_p["mercado"], sel_p["seleccion"],
                  Decimal(str(sel_p["cuota"])), Decimal(str(monto)), Decimal(str(ganancia_pot)),
                  datetime.now().isoformat()))
             bet_id = cur.fetchone()[0]
 
-        # Actualizar referencia
         with get_conn() as conn:
-            conn.cursor().execute("UPDATE transacciones SET referencia=%s WHERE user_id=%s AND tipo='stake' ORDER BY id DESC LIMIT 1",
+            conn.cursor().execute(
+                "UPDATE transacciones SET referencia=%s WHERE user_id=%s AND tipo='stake' ORDER BY id DESC LIMIT 1",
                 (f"apuesta:{bet_id}", user.id))
 
         fl(user.id)["paso"] = None
@@ -1387,15 +1138,13 @@ async def flow_text_handler(update, context):
 
 
 # ============================================================================
-# HANDLER DE FOTO PARA DEPÓSITOS
+# FOTO = captura de depósito
 # ============================================================================
 async def photo_handler(update, context):
     user = update.effective_user
     paso = fl(user.id).get("paso")
-    if paso != "deposito_captura":
-        return
-    if not update.message.photo:
-        return
+    if paso != "deposito_captura": return
+    if not update.message.photo: return
 
     monto = fl(user.id).get("monto", 0)
     file_id = update.message.photo[-1].file_id
@@ -1449,19 +1198,15 @@ async def retiro_confirmar_cb(update, context):
     monto = fl(user.id).get("monto", 0)
     datos = fl(user.id).get("datos", "")
     if not monto or not datos:
-        await q.edit_message_text("❌ Sesión expirada.",
-            parse_mode="HTML",
+        await q.edit_message_text("❌ Sesión expirada.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]]))
         return
-
     balance, _ = get_balance(user.id)
     if balance < Decimal(str(monto)):
-        await q.edit_message_text("❌ Saldo insuficiente.",
-            parse_mode="HTML",
+        await q.edit_message_text("❌ Saldo insuficiente.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]]))
         return
 
-    # Crear retiro pendiente (no descontamos aún; se descuenta al aprobar)
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""INSERT INTO retiros
@@ -1472,12 +1217,10 @@ async def retiro_confirmar_cb(update, context):
         rid = cur.fetchone()[0]
 
     fl(user.id)["paso"] = None
-
     await q.edit_message_text(
         f"⏳ <b>Retiro en revisión</b>\n\n"
         f"🆔 #{rid}\n💰 {monto:.2f} CUP\n📤 {esc(datos)}\n\n"
-        f"Un admin lo procesará y te transferirá manualmente.\n"
-        f"Te avisamos al aprobarse.",
+        f"Un admin lo procesará y te transferirá manualmente.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]]))
 
@@ -1504,7 +1247,7 @@ async def retiro_confirmar_cb(update, context):
 
 
 # ============================================================================
-# ADMIN: APROBAR DEPÓSITOS
+# ADMIN: APROBAR/RECHAZAR
 # ============================================================================
 async def admin_deposito_cb(update, context):
     q = update.callback_query; await q.answer()
@@ -1536,7 +1279,6 @@ async def admin_deposito_cb(update, context):
             except: pass
         return
 
-    # Aprobar
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT user_id, monto FROM depositos
@@ -1574,9 +1316,6 @@ async def admin_deposito_cb(update, context):
         except: pass
 
 
-# ============================================================================
-# ADMIN: APROBAR RETIROS
-# ============================================================================
 async def admin_retiro_cb(update, context):
     q = update.callback_query; await q.answer()
     if q.from_user.id != ADMIN_ID:
@@ -1605,7 +1344,6 @@ async def admin_retiro_cb(update, context):
         except: pass
         return
 
-    # Aprobar: descontar saldo
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT user_id, monto FROM retiros
@@ -1681,7 +1419,6 @@ async def job_liquidar_apuestas(context):
                 resultado_real=%s, verificado_en=%s WHERE id=%s""",
                 (nuevo_estado, f"{fh}-{fa}", datetime.now().isoformat(), bid))
 
-        # Notificar
         try:
             if ok:
                 await context.bot.send_message(chat_id=uid,
@@ -1706,7 +1443,7 @@ async def job_liquidar_apuestas(context):
 
 
 # ============================================================================
-# ADMIN: COMANDOS EXTRA
+# COMANDOS EXTRA
 # ============================================================================
 async def cmd_admin(update, context):
     if update.effective_user.id != ADMIN_ID: return
@@ -1753,6 +1490,8 @@ def main():
         log("❌ Faltan tokens"); return
     if not DATABASE_URL:
         log("❌ Falta DATABASE_URL"); return
+    if not ODDS_API_KEY:
+        log("⚠️ Falta ODDS_API_KEY — las cuotas no estarán disponibles")
 
     init_pool(); init_db()
     init_llm()
@@ -1760,25 +1499,23 @@ def main():
     log(f"👑 Admin ID: {ADMIN_ID}")
     log(f"👥 Grupo admin ID: {ADMIN_GROUP_ID}")
     log(f"🔒 Beta cerrada: {'SÍ' if BETA_CERRADA else 'NO'} ({len(BETA_WHITELIST)} users)")
-    log(f"💰 Matchbook: {'ON' if MATCHBOOK_USER else 'OFF'} (margen {MB_MARGEN*100:.1f}%)")
+    log(f"🏦 The Odds API: {'ON' if ODDS_API_KEY else 'OFF'}")
+    log(f"💵 Margen casa: {CASA_MARGEN*100:.0f}%")
+    log(f"🎯 Casa ancla: Pinnacle (fallback: mejor disponible)")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
-    # Middleware de términos
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
 
-    # Comandos
     for cmd, fn in [("start", cmd_start), ("menu", cmd_menu),
                      ("terminos", cmd_terminos), ("whoami", cmd_whoami),
                      ("admin", cmd_admin)]:
         app.add_handler(CommandHandler(cmd, fn))
 
-    # Callbacks
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(menu_main_cb, pattern="^menu:main$"))
 
-    # Apostar
     app.add_handler(CallbackQueryHandler(bet_paises_cb, pattern="^bet:paises$"))
     app.add_handler(CallbackQueryHandler(bet_pais_cb, pattern=r"^bet:pais:"))
     app.add_handler(CallbackQueryHandler(bet_liga_cb, pattern=r"^bet:liga:"))
@@ -1786,20 +1523,15 @@ def main():
     app.add_handler(CallbackQueryHandler(bet_mkt_cb, pattern=r"^bet:mkt:"))
     app.add_handler(CallbackQueryHandler(bet_sel_cb, pattern=r"^bet:sel:"))
 
-    # Mi dinero
     app.add_handler(CallbackQueryHandler(money_main_cb, pattern="^money:main$"))
     app.add_handler(CallbackQueryHandler(money_dep_cb, pattern="^money:dep$"))
     app.add_handler(CallbackQueryHandler(money_wit_cb, pattern="^money:wit$"))
     app.add_handler(CallbackQueryHandler(money_hist_cb, pattern="^money:hist$"))
-
-    # Retiro
     app.add_handler(CallbackQueryHandler(retiro_confirmar_cb, pattern="^retiro:confirmar$"))
 
-    # Mis apuestas / ayuda
     app.add_handler(CallbackQueryHandler(bets_list_cb, pattern="^bets:list$"))
     app.add_handler(CallbackQueryHandler(help_ai_cb, pattern="^help:ai$"))
 
-    # Admin (depósitos / retiros)
     app.add_handler(CallbackQueryHandler(admin_deposito_cb, pattern=r"^dep:(ok|no):"))
     app.add_handler(CallbackQueryHandler(admin_retiro_cb, pattern=r"^ret:(ok|no):"))
 
@@ -1810,7 +1542,6 @@ def main():
     # Fotos: depósito
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
 
-    # Job de liquidación
     if app.job_queue:
         app.job_queue.run_repeating(job_liquidar_apuestas,
                                      interval=VERIFICAR_INTERVALO_MIN * 60, first=30)
