@@ -8,7 +8,8 @@
 - Depósitos por captura → grupo admin → aprobar/rechazar
 - Liquidación automática al finalizar partido
 - Soporte IA con contexto del usuario
-- /diagodds: diagnóstico de The Odds API (solo admin)
+- /diagodds: diagnóstico de The Odds API
+- /diagmatches: lista partidos con cuotas de Pinnacle
 """
 
 import os, asyncio, time, json, math, threading, unicodedata, re
@@ -24,10 +25,8 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                             MessageHandler, ContextTypes, ApplicationHandlerStop, filters)
 
-# Cargar .env ANTES de leer variables
 load_dotenv()
 
-# IA (opcional)
 try:
     import google.generativeai as genai
     GENAI_DISPONIBLE = True
@@ -40,7 +39,8 @@ except ImportError:
 # ============================================================================
 def _env(key, default=""):
     v = os.getenv(key, default)
-    if v is None: return default
+    if v is None:
+        return default
     return v.strip().replace("\t", "").replace("\r", "").replace("\n", "")
 
 
@@ -141,7 +141,8 @@ ALIASES = {
 
 
 def _normalizar_nombre(s):
-    if not s: return ""
+    if not s:
+        return ""
     s = _strip_accents(s).lower().strip()
     for ch in ['.', ',', "'", '’', '·', '/']:
         s = s.replace(ch, ' ')
@@ -149,20 +150,27 @@ def _normalizar_nombre(s):
     for prefix in ['fc ', 'cf ', 'sc ', 'as ', 'ac ', 'ss ', 'ssc ',
                    'ud ', 'cd ', 'rc ', 'rcd ', 'us ']:
         if s.startswith(prefix):
-            s = s[len(prefix):]; break
+            s = s[len(prefix):]
+            break
     for suffix in [' fc', ' cf', ' sc', ' afc', ' ac', ' fk', ' bk', ' calcio']:
         if s.endswith(suffix):
-            s = s[:-len(suffix)]; break
+            s = s[:-len(suffix)]
+            break
     s = s.strip()
-    if s in ALIASES: s = ALIASES[s]
+    if s in ALIASES:
+        s = ALIASES[s]
     return s
 
 
 def _nombres_coinciden(a, b):
-    if not a or not b: return False
-    if a == b: return True
-    if len(a) >= 4 and a in b: return True
-    if len(b) >= 4 and b in a: return True
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 4 and a in b:
+        return True
+    if len(b) >= 4 and b in a:
+        return True
     wa, wb = a.split(), b.split()
     if len(wa) >= 2 and len(wb) >= 2 and wa[0] == wb[0] and wa[-1] == wb[-1]:
         return True
@@ -177,14 +185,16 @@ def cuota_con_margen(cuota_ancla, margen=CASA_MARGEN):
 
 def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
     out = {}
-    if not casa_bm: return out
+    if not casa_bm:
+        return out
     for market in casa_bm.get("markets", []):
         key = market.get("key")
         if key == "h2h":
             for o in market.get("outcomes", []):
                 name_norm = _normalizar_nombre(o.get("name", ""))
                 price = o.get("price")
-                if not price: continue
+                if not price:
+                    continue
                 if _nombres_coinciden(home_norm, name_norm):
                     out["1"] = price
                 elif _nombres_coinciden(away_norm, name_norm):
@@ -196,16 +206,23 @@ def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
                 point = o.get("point")
                 price = o.get("price")
                 name = (o.get("name") or "").lower()
-                if not price or point is None: continue
+                if not price or point is None:
+                    continue
                 if point == 1.5:
-                    if "over" in name: out["over_15"] = price
-                    elif "under" in name: out["under_15"] = price
+                    if "over" in name:
+                        out["over_15"] = price
+                    elif "under" in name:
+                        out["under_15"] = price
                 elif point == 2.5:
-                    if "over" in name: out["over_25"] = price
-                    elif "under" in name: out["under_25"] = price
+                    if "over" in name:
+                        out["over_25"] = price
+                    elif "under" in name:
+                        out["under_25"] = price
                 elif point == 3.5:
-                    if "over" in name: out["over_35"] = price
-                    elif "under" in name: out["under_35"] = price
+                    if "over" in name:
+                        out["over_35"] = price
+                    elif "under" in name:
+                        out["under_35"] = price
     return out
 
 
@@ -224,7 +241,7 @@ def _odds_request(url, params):
         try:
             body = r.json()
             return None, f"422 {body}"
-        except:
+        except Exception:
             return None, f"422 {r.text[:300]}"
     return None, f"{r.status_code} {r.text[:300]}"
 
@@ -279,13 +296,16 @@ def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set
     for match in data:
         api_home = _normalizar_nombre(match.get("home_team", ""))
         api_away = _normalizar_nombre(match.get("away_team", ""))
-        if not _nombres_coinciden(home_norm, api_home): continue
-        if not _nombres_coinciden(away_norm, api_away): continue
+        if not _nombres_coinciden(home_norm, api_home):
+            continue
+        if not _nombres_coinciden(away_norm, api_away):
+            continue
 
         bms = match.get("bookmakers", [])
         pinn = next((bm for bm in bms if bm.get("key") == ODDS_BOOKMAKER), None)
         if not pinn:
-            log(f"⚠️ {equipo_local} vs {equipo_visitante}: sin Pinnacle (casas: {[b.get('key') for b in bms]})")
+            log(f"⚠️ {equipo_local} vs {equipo_visitante}: sin Pinnacle "
+                f"(casas: {[b.get('key') for b in bms]})")
             continue
 
         cuotas_raw = _extraer_cuotas_pinnacle(pinn, home_norm, away_norm)
@@ -315,14 +335,45 @@ def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set
     return None
 
 
+def listar_partidos_con_cuotas(liga_fd):
+    """Devuelve lista de partidos con cuotas de Pinnacle en la liga dada."""
+    liga_odds = LIGAS_ODDS.get(liga_fd)
+    if not liga_odds or not ODDS_API_KEY:
+        return []
+    try:
+        r = requests.get(
+            f"{ODDS_BASE}/sports/{liga_odds}/odds",
+            params={
+                "apiKey": ODDS_API_KEY,
+                "regions": ODDS_REGION,
+                "markets": "h2h",
+                "bookmakers": ODDS_BOOKMAKER,
+                "oddsFormat": "decimal",
+            },
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return []
+        return [(m.get("home_team"), m.get("away_team")) for m in r.json()]
+    except Exception:
+        return []
+
+
 # ============================================================================
 # UTILIDADES
 # ============================================================================
-def log(msg): print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
 def esc(t):
-    if t is None: return ""
-    return str(t).replace('&','&amp;').replace('<','&lt;').replace('>','&gt;')
-def code(t): return f"<code>{t}</code>"
+    if t is None:
+        return ""
+    return str(t).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def code(t):
+    return f"<code>{t}</code>"
 
 
 def ajustar_fecha_mostrar(utc_iso):
@@ -330,7 +381,8 @@ def ajustar_fecha_mostrar(utc_iso):
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         return (dt - timedelta(hours=4)).strftime("%d/%m %H:%M")
-    except: return "?"
+    except Exception:
+        return "?"
 
 
 def ajustar_fecha_iso(utc_iso):
@@ -338,7 +390,8 @@ def ajustar_fecha_iso(utc_iso):
         s = utc_iso.replace("Z", "+00:00")
         dt = datetime.fromisoformat(s)
         return (dt - timedelta(hours=4)).strftime("%H:%M")
-    except: return "?"
+    except Exception:
+        return "?"
 
 
 MERCADO_LABEL = {
@@ -358,11 +411,13 @@ MERCADO_LABEL = {
 def init_llm():
     global _llm_model
     if not GEMINI_KEY or not GENAI_DISPONIBLE:
-        log("⚠️ IA no configurada"); return
+        log("⚠️ IA no configurada")
+        return
     try:
         genai.configure(api_key=GEMINI_KEY)
     except Exception as e:
-        log(f"⚠️ IA config: {e}"); return
+        log(f"⚠️ IA config: {e}")
+        return
     for nombre in ['gemini-2.0-flash', 'gemini-2.5-flash',
                    'gemini-flash-latest', 'gemini-1.5-flash-latest']:
         try:
@@ -383,7 +438,8 @@ def init_llm():
 # ============================================================================
 def init_pool():
     global _pool
-    if not DATABASE_URL: raise Exception("❌ Falta DATABASE_URL")
+    if not DATABASE_URL:
+        raise Exception("❌ Falta DATABASE_URL")
     _pool = pool.SimpleConnectionPool(1, 15, dsn=DATABASE_URL)
     log("🔌 Pool Postgres listo")
 
@@ -392,9 +448,11 @@ def init_pool():
 def get_conn():
     conn = _pool.getconn()
     try:
-        yield conn; conn.commit()
+        yield conn
+        conn.commit()
     except Exception:
-        conn.rollback(); raise
+        conn.rollback()
+        raise
     finally:
         _pool.putconn(conn)
 
@@ -493,14 +551,17 @@ _TYC_CACHE, _TYC_LOCK = {}, threading.Lock()
 
 
 def ha_aceptado_terminos(user_id):
-    if ADMIN_ID and user_id == ADMIN_ID: return True
+    if ADMIN_ID and user_id == ADMIN_ID:
+        return True
     with _TYC_LOCK:
-        if user_id in _TYC_CACHE: return _TYC_CACHE[user_id]
+        if user_id in _TYC_CACHE:
+            return _TYC_CACHE[user_id]
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT 1 FROM usuarios_aceptaron_terminos WHERE user_id = %s", (user_id,))
         ok = cur.fetchone() is not None
-    with _TYC_LOCK: _TYC_CACHE[user_id] = ok
+    with _TYC_LOCK:
+        _TYC_CACHE[user_id] = ok
     return ok
 
 
@@ -510,7 +571,8 @@ def registrar_aceptacion_terminos(user_id, username):
             (user_id, username, aceptado_en) VALUES (%s,%s,%s)
             ON CONFLICT (user_id) DO UPDATE SET aceptado_en = EXCLUDED.aceptado_en""",
             (user_id, username, datetime.now().isoformat()))
-    with _TYC_LOCK: _TYC_CACHE[user_id] = True
+    with _TYC_LOCK:
+        _TYC_CACHE[user_id] = True
 
 
 TEXTO_TERMINOS = (
@@ -538,10 +600,13 @@ TEXTO_TERMINOS = (
 # ============================================================================
 def cache_get(key, ttl):
     with get_conn() as conn:
-        cur = conn.cursor(); cur.execute("SELECT data,ts FROM cache WHERE key=%s", (key,))
+        cur = conn.cursor()
+        cur.execute("SELECT data,ts FROM cache WHERE key=%s", (key,))
         row = cur.fetchone()
-    if not row: return None
-    if time.time() - row[1] > ttl: return None
+    if not row:
+        return None
+    if time.time() - row[1] > ttl:
+        return None
     return json.loads(row[0])
 
 
@@ -580,7 +645,8 @@ def _lock_user(conn, user_id):
     cur = conn.cursor()
     cur.execute("SELECT balance FROM usuarios_casa WHERE user_id=%s FOR UPDATE", (user_id,))
     row = cur.fetchone()
-    if not row: raise Exception("Usuario no existe")
+    if not row:
+        raise Exception("Usuario no existe")
     return Decimal(str(row[0]))
 
 
@@ -639,10 +705,12 @@ def historial_transacciones(user_id, limite=15):
 def _get(endpoint, params=None, ttl=3600):
     key = endpoint + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
     c = cache_get(key, ttl)
-    if c is not None: return c
+    if c is not None:
+        return c
     global _last_call
     d = time.time() - _last_call
-    if d < 6: time.sleep(6 - d)
+    if d < 6:
+        time.sleep(6 - d)
 
     token = (FD_KEY or "").strip().replace("\t", "").replace("\n", "").replace("\r", "")
     if not token:
@@ -651,74 +719,99 @@ def _get(endpoint, params=None, ttl=3600):
 
     try:
         r = requests.get(f"{BASE}/{endpoint}", headers=headers, params=params, timeout=20)
-    except requests.RequestException as e: raise Exception(f"Red: {e}")
+    except requests.RequestException as e:
+        raise Exception(f"Red: {e}")
     _last_call = time.time()
-    if r.status_code == 429: raise Exception("Rate limit")
-    if r.status_code != 200: raise Exception(f"API {r.status_code}")
-    data = r.json(); cache_set(key, data); return data
+    if r.status_code == 429:
+        raise Exception("Rate limit")
+    if r.status_code != 200:
+        raise Exception(f"API {r.status_code}")
+    data = r.json()
+    cache_set(key, data)
+    return data
 
 
 def get_partidos_por_jornada(cid, limite=10):
     hoy = date.today().isoformat()
     try:
-        h = _get(f"competitions/{cid}/matches", {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
+        h = _get(f"competitions/{cid}/matches",
+                 {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
         ph = h.get('matches', [])
         if ph:
-            ph.sort(key=lambda x: x['utcDate']); return ph[:limite], "hoy"
-    except: pass
+            ph.sort(key=lambda x: x['utcDate'])
+            return ph[:limite], "hoy"
+    except Exception:
+        pass
     hasta = (date.today() + timedelta(days=90)).isoformat()
-    f = _get(f"competitions/{cid}/matches", {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
+    f = _get(f"competitions/{cid}/matches",
+             {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
     todos = f.get('matches', [])
     futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
-    if not futuros: return [], "sin partidos"
+    if not futuros:
+        return [], "sin partidos"
     mds = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
     if mds:
-        p = min(mds); j = [m for m in futuros if m.get('matchday') == p]
-        j.sort(key=lambda x: x['utcDate']); return j[:limite], f"jornada {p}"
-    futuros.sort(key=lambda x: x['utcDate']); return futuros[:limite], "próximos"
+        p = min(mds)
+        j = [m for m in futuros if m.get('matchday') == p]
+        j.sort(key=lambda x: x['utcDate'])
+        return j[:limite], f"jornada {p}"
+    futuros.sort(key=lambda x: x['utcDate'])
+    return futuros[:limite], "próximos"
 
 
 def _get_match(mid):
     try:
         d = _get(f"matches/{mid}", ttl=60)
-        if isinstance(d, dict) and 'homeTeam' in d: return d
-        if isinstance(d, dict) and d.get('matches'): return d['matches'][0]
+        if isinstance(d, dict) and 'homeTeam' in d:
+            return d
+        if isinstance(d, dict) and d.get('matches'):
+            return d['matches'][0]
         return None
-    except: return None
+    except Exception:
+        return None
 
 
 def obtener_estado_partido(match_id):
     key = f"estado_partido_{match_id}"
     cached = cache_get(key, TTL_ESTADO_PARTIDO)
-    if cached is not None: return cached
+    if cached is not None:
+        return cached
     try:
         m = _get_match(match_id)
-        if not m: return None
+        if not m:
+            return None
         status = m.get('status', 'SCHEDULED')
         ft = m.get('score', {}).get('fullTime', {}) or {}
         result = {'status': status, 'fh': ft.get('home'), 'fa': ft.get('away'),
                   'utcDate': m.get('utcDate', '')}
         cache_set(key, result)
         return result
-    except: return None
+    except Exception:
+        return None
 
 
 def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
     ft_t = ft_h + ft_a
     if mercado == '1X2':
-        return (ft_h > ft_a) if seleccion=='LOCAL' else ((ft_h == ft_a) if seleccion=='EMPATE' else (ft_h < ft_a))
+        return (ft_h > ft_a) if seleccion == 'LOCAL' else (
+            (ft_h == ft_a) if seleccion == 'EMPATE' else (ft_h < ft_a))
     if mercado == 'DOBLE':
-        if seleccion == '1X': return ft_h >= ft_a
-        if seleccion == '12': return ft_h != ft_a
+        if seleccion == '1X':
+            return ft_h >= ft_a
+        if seleccion == '12':
+            return ft_h != ft_a
         return ft_h <= ft_a
     if mercado == 'BTTS':
         ambos = ft_h > 0 and ft_a > 0
         return ambos if seleccion == 'SI' else (not ambos)
-    if mercado == 'GOLES_15': return (ft_t > 1.5) if seleccion=='OVER' else (ft_t < 1.5)
-    if mercado == 'GOLES_25': return (ft_t > 2.5) if seleccion=='OVER' else (ft_t < 2.5)
-    if mercado == 'GOLES_35': return (ft_t > 3.5) if seleccion=='OVER' else (ft_t < 3.5)
+    if mercado == 'GOLES_15':
+        return (ft_t > 1.5) if seleccion == 'OVER' else (ft_t < 1.5)
+    if mercado == 'GOLES_25':
+        return (ft_t > 2.5) if seleccion == 'OVER' else (ft_t < 2.5)
+    if mercado == 'GOLES_35':
+        return (ft_t > 3.5) if seleccion == 'OVER' else (ft_t < 3.5)
     if mercado == 'DNB':
-        return (ft_h > ft_a) if seleccion=='LOCAL' else (ft_a > ft_h)
+        return (ft_h > ft_a) if seleccion == 'LOCAL' else (ft_a > ft_h)
     return None
 
 
@@ -728,12 +821,16 @@ def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
 STATE = {}
 FLOW = {}
 
+
 def st(uid):
-    if uid not in STATE: STATE[uid] = {}
+    if uid not in STATE:
+        STATE[uid] = {}
     return STATE[uid]
 
+
 def fl(uid):
-    if uid not in FLOW: FLOW[uid] = {}
+    if uid not in FLOW:
+        FLOW[uid] = {}
     return FLOW[uid]
 
 
@@ -742,7 +839,8 @@ def fl(uid):
 # ============================================================================
 async def auth_middleware(update, context):
     user = update.effective_user
-    if not user: raise ApplicationHandlerStop
+    if not user:
+        raise ApplicationHandlerStop
 
     if BETA_CERRADA and user.id not in BETA_WHITELIST and user.id != ADMIN_ID:
         if update.message:
@@ -761,7 +859,8 @@ async def auth_middleware(update, context):
                     parse_mode="HTML")
                 raise ApplicationHandlerStop
             if update.callback_query and update.callback_query.data:
-                if update.callback_query.data.startswith("tyc:"): return
+                if update.callback_query.data.startswith("tyc:"):
+                    return
             if update.callback_query:
                 await update.callback_query.answer("Primero acepta los términos", show_alert=True)
                 raise ApplicationHandlerStop
@@ -769,7 +868,8 @@ async def auth_middleware(update, context):
                 await enviar_terminos(update, context)
                 raise ApplicationHandlerStop
             raise ApplicationHandlerStop
-    except ApplicationHandlerStop: raise
+    except ApplicationHandlerStop:
+        raise
     except Exception as e:
         log(f"⚠️ T&C: {e}")
     return
@@ -800,7 +900,7 @@ def _menu_kb(user_id):
 async def cmd_start(update, context):
     user = update.effective_user
     get_o_crear_usuario(user.id, user.username, user.first_name)
-    balance, bloqueado = get_balance(user.id)
+    balance, _ = get_balance(user.id)
     await update.message.reply_text(
         f"🏠 <b>Menú Principal</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -815,12 +915,17 @@ async def cmd_menu(update, context):
 
 
 async def tyc_cb(update, context):
-    q = update.callback_query; user = q.from_user
+    q = update.callback_query
+    user = q.from_user
     if not q.data.startswith("tyc:aceptar"):
-        await q.answer(); return
-    try: registrar_aceptacion_terminos(user.id, user.username)
+        await q.answer()
+        return
+    try:
+        registrar_aceptacion_terminos(user.id, user.username)
     except Exception as e:
-        log(f"⚠️ {e}"); await q.answer("Error", show_alert=True); return
+        log(f"⚠️ {e}")
+        await q.answer("Error", show_alert=True)
+        return
     await q.answer("✅ Aceptado")
     get_o_crear_usuario(user.id, user.username, user.first_name)
     balance, _ = get_balance(user.id)
@@ -835,7 +940,8 @@ async def tyc_cb(update, context):
 
 
 async def menu_main_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     balance, _ = get_balance(q.from_user.id)
     await q.edit_message_text(
         f"🏠 <b>Menú Principal</b>\n"
@@ -854,7 +960,8 @@ async def cmd_terminos(update, context):
 # FLUJO APOSTAR
 # ============================================================================
 async def bet_paises_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT pais, MIN(id) FROM competiciones_pais
@@ -874,7 +981,8 @@ async def bet_paises_cb(update, context):
 
 
 async def bet_pais_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     pais = q.data.split(":", 2)[2]
     with get_conn() as conn:
         cur = conn.cursor()
@@ -891,7 +999,8 @@ async def bet_pais_cb(update, context):
 
 
 async def bet_liga_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     cid = q.data.split(":", 2)[2]
     st(q.from_user.id)["liga"] = cid
     await q.edit_message_text("⏳ Buscando partidos...", parse_mode="HTML")
@@ -935,7 +1044,8 @@ async def bet_liga_cb(update, context):
         h = m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?')
         a = m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?')
         hora = ajustar_fecha_iso(m['utcDate'])
-        kb.append([InlineKeyboardButton(f"{h} vs {a} · {hora}", callback_data=f"bet:match:{m['id']}")])
+        kb.append([InlineKeyboardButton(f"{h} vs {a} · {hora}",
+                                          callback_data=f"bet:match:{m['id']}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
     await q.edit_message_text(
         f"⚽ <b>{esc(nombre_liga)}</b> — {esc(origen).capitalize()}\n\nElige un partido:",
@@ -943,7 +1053,8 @@ async def bet_liga_cb(update, context):
 
 
 async def bet_match_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     mid = q.data.split(":", 2)[2]
     partidos = st(q.from_user.id).get("partidos", {})
     info_m = partidos.get(mid)
@@ -959,11 +1070,21 @@ async def bet_match_cb(update, context):
         cache_get, cache_set)
 
     if not cuotas_data:
+        # Mostrar partidos que SÍ tienen cuotas en esa liga
+        disponibles = await asyncio.to_thread(listar_partidos_con_cuotas, info_m["fd_cid"])
+        extra = ""
+        if disponibles:
+            extra = "\n\n💡 <b>Partidos con cuotas ahora:</b>\n"
+            for h, a in disponibles[:6]:
+                extra += f"• {esc(h)} vs {esc(a)}\n"
+        else:
+            extra = "\n\n⚠️ No hay ningún partido de esta liga con cuotas ahora mismo."
+
         await q.edit_message_text(
             f"⚠️ No hay cuotas de Pinnacle para:\n\n"
             f"<b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n\n"
-            f"Puede que el partido esté muy lejos o Pinnacle no haya abierto mercado aún. "
-            f"Prueba otro o espera unas horas.",
+            f"Puede que el partido esté muy lejos o Pinnacle no haya abierto mercado aún."
+            f"{extra}",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"bet:liga:{info_m['fd_cid']}")]]))
         return
@@ -1016,7 +1137,8 @@ async def bet_match_cb(update, context):
 
     kb = []
     for tipo in mercados:
-        kb.append([InlineKeyboardButton(MERCADO_LABEL.get(tipo, tipo), callback_data=f"bet:mkt:{tipo}")])
+        kb.append([InlineKeyboardButton(MERCADO_LABEL.get(tipo, tipo),
+                                          callback_data=f"bet:mkt:{tipo}")])
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
 
     await q.edit_message_text(
@@ -1032,7 +1154,8 @@ def _trunc_label(s, n=22):
 
 
 async def bet_mkt_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     tipo = q.data.split(":", 2)[2]
     mercados = st(q.from_user.id).get("mercados", {})
     match_info = st(q.from_user.id).get("match_actual")
@@ -1059,16 +1182,20 @@ async def bet_mkt_cb(update, context):
 
 
 async def bet_sel_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     runner_id = q.data.split(":", 2)[2]
     tipo = st(q.from_user.id).get("mercado_actual")
     match_info = st(q.from_user.id).get("match_actual")
     mercados = st(q.from_user.id).get("mercados", {})
-    if not tipo or not match_info: return
+    if not tipo or not match_info:
+        return
     m = mercados.get(tipo)
-    if not m: return
+    if not m:
+        return
     runner = next((r for r in m["runners"] if r["id"] == runner_id), None)
-    if not runner: return
+    if not runner:
+        return
     cuota = runner["cuota"]
     st(q.from_user.id)["seleccion_pendiente"] = {
         "mercado": tipo, "seleccion": runner["name"],
@@ -1094,7 +1221,8 @@ async def bet_sel_cb(update, context):
 # MI DINERO
 # ============================================================================
 async def money_main_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     balance, _ = get_balance(q.from_user.id)
     kb = [
         [InlineKeyboardButton("💰 Depositar", callback_data="money:dep"),
@@ -1108,7 +1236,8 @@ async def money_main_cb(update, context):
 
 
 async def money_dep_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     fl(q.from_user.id)["paso"] = "deposito_monto"
     await q.edit_message_text(
         f"💰 <b>Depositar</b>\n\n"
@@ -1120,10 +1249,12 @@ async def money_dep_cb(update, context):
 
 
 async def money_wit_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     balance, _ = get_balance(q.from_user.id)
     if balance < RETIRO_MIN:
-        await q.answer(f"Saldo mínimo {RETIRO_MIN:.0f} CUP para retirar", show_alert=True); return
+        await q.answer(f"Saldo mínimo {RETIRO_MIN:.0f} CUP para retirar", show_alert=True)
+        return
     fl(q.from_user.id)["paso"] = "retiro_monto"
     fl(q.from_user.id)["balance_retiro"] = float(balance)
     await q.edit_message_text(
@@ -1136,7 +1267,8 @@ async def money_wit_cb(update, context):
 
 
 async def money_hist_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     rows = historial_transacciones(q.from_user.id, 15)
     if not rows:
         txt = "📜 Aún no tienes movimientos."
@@ -1157,7 +1289,8 @@ async def money_hist_cb(update, context):
 # MIS APUESTAS
 # ============================================================================
 async def bets_list_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT id, local, visitante, mercado, seleccion, cuota, stake,
@@ -1193,7 +1326,8 @@ async def bets_list_cb(update, context):
 # AYUDA / SOPORTE IA
 # ============================================================================
 async def help_ai_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     await q.edit_message_text(
         "💬 <b>Ayuda / Soporte</b>\n\n"
         "Puedo responder preguntas sobre cómo funciona el bot:\n"
@@ -1232,8 +1366,10 @@ CONTEXTO DEL USUARIO:
 async def responder_consulta(update, context):
     user = update.effective_user
     texto = (update.message.text or "").strip()
-    if not texto or texto.startswith("/"): return
-    if fl(user.id).get("paso"): return
+    if not texto or texto.startswith("/"):
+        return
+    if fl(user.id).get("paso"):
+        return
 
     balance, _ = get_balance(user.id)
     with get_conn() as conn:
@@ -1268,20 +1404,24 @@ async def responder_consulta(update, context):
 async def flow_text_handler(update, context):
     user = update.effective_user
     paso = fl(user.id).get("paso")
-    if not paso: return
+    if not paso:
+        return
     txt = (update.message.text or "").strip().replace(",", ".")
     try:
         monto = float(txt)
-        if monto <= 0: raise ValueError
-    except:
+        if monto <= 0:
+            raise ValueError
+    except Exception:
         await update.message.reply_text("❌ Envía un número válido.")
         return
 
     if paso == "deposito_monto":
         if monto < DEPOSITO_MIN:
-            await update.message.reply_text(f"❌ Mínimo {DEPOSITO_MIN:.0f} CUP."); return
+            await update.message.reply_text(f"❌ Mínimo {DEPOSITO_MIN:.0f} CUP.")
+            return
         if monto > DEPOSITO_MAX:
-            await update.message.reply_text(f"❌ Máximo {DEPOSITO_MAX:.0f} CUP."); return
+            await update.message.reply_text(f"❌ Máximo {DEPOSITO_MAX:.0f} CUP.")
+            return
         fl(user.id)["paso"] = "deposito_captura"
         fl(user.id)["monto"] = monto
         await update.message.reply_text(
@@ -1296,9 +1436,11 @@ async def flow_text_handler(update, context):
     if paso == "retiro_monto":
         bal = fl(user.id).get("balance_retiro", 0)
         if monto < RETIRO_MIN:
-            await update.message.reply_text(f"❌ Mínimo {RETIRO_MIN:.0f} CUP."); return
+            await update.message.reply_text(f"❌ Mínimo {RETIRO_MIN:.0f} CUP.")
+            return
         if monto > bal:
-            await update.message.reply_text(f"❌ Saldo insuficiente ({bal:.2f} CUP)."); return
+            await update.message.reply_text(f"❌ Saldo insuficiente ({bal:.2f} CUP).")
+            return
         fl(user.id)["paso"] = "retiro_datos"
         fl(user.id)["monto"] = monto
         await update.message.reply_text(
@@ -1332,13 +1474,16 @@ async def flow_text_handler(update, context):
             await update.message.reply_text("❌ Sesión expirada.")
             return
         if monto < APUESTA_MIN:
-            await update.message.reply_text(f"❌ Mínimo {APUESTA_MIN:.0f} CUP."); return
+            await update.message.reply_text(f"❌ Mínimo {APUESTA_MIN:.0f} CUP.")
+            return
         if monto > APUESTA_MAX:
-            await update.message.reply_text(f"❌ Máximo {APUESTA_MAX:.0f} CUP."); return
+            await update.message.reply_text(f"❌ Máximo {APUESTA_MAX:.0f} CUP.")
+            return
 
         balance, _ = get_balance(user.id)
         if Decimal(str(monto)) > balance:
-            await update.message.reply_text(f"❌ Saldo insuficiente ({float(balance):.2f} CUP)."); return
+            await update.message.reply_text(f"❌ Saldo insuficiente ({float(balance):.2f} CUP).")
+            return
 
         ok, nuevo_balance, err = aplicar_transaccion(
             user.id, "stake", monto,
@@ -1346,7 +1491,8 @@ async def flow_text_handler(update, context):
             metadata={"mercado": sel_p["mercado"], "seleccion": sel_p["seleccion"],
                       "cuota": sel_p["cuota"], "match_id": match_info["match_id"]})
         if not ok:
-            await update.message.reply_text(f"❌ {err}"); return
+            await update.message.reply_text(f"❌ {err}")
+            return
 
         ganancia_pot = round(monto * sel_p["cuota"], 2)
         with get_conn() as conn:
@@ -1355,7 +1501,8 @@ async def flow_text_handler(update, context):
                 (user_id, username, match_id, casa_ancla, liga, liga_nombre,
                  local, visitante, fecha, mercado, seleccion, cuota, stake,
                  ganancia_potencial, estado, creado_en)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pendiente',%s) RETURNING id""",
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pendiente',%s)
+                RETURNING id""",
                 (user.id, user.username, match_info["match_id"],
                  match_info.get("casa_ancla"), match_info["liga"], match_info["liga"],
                  match_info["home"], match_info["away"],
@@ -1366,7 +1513,8 @@ async def flow_text_handler(update, context):
 
         with get_conn() as conn:
             conn.cursor().execute(
-                "UPDATE transacciones SET referencia=%s WHERE user_id=%s AND tipo='stake' ORDER BY id DESC LIMIT 1",
+                "UPDATE transacciones SET referencia=%s "
+                "WHERE user_id=%s AND tipo='stake' ORDER BY id DESC LIMIT 1",
                 (f"apuesta:{bet_id}", user.id))
 
         fl(user.id)["paso"] = None
@@ -1395,8 +1543,10 @@ async def flow_text_handler(update, context):
 async def photo_handler(update, context):
     user = update.effective_user
     paso = fl(user.id).get("paso")
-    if paso != "deposito_captura": return
-    if not update.message.photo: return
+    if paso != "deposito_captura":
+        return
+    if not update.message.photo:
+        return
 
     monto = fl(user.id).get("monto", 0)
     file_id = update.message.photo[-1].file_id
@@ -1445,7 +1595,8 @@ async def photo_handler(update, context):
 # RETIRO CONFIRMAR
 # ============================================================================
 async def retiro_confirmar_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     user = q.from_user
     monto = fl(user.id).get("monto", 0)
     datos = fl(user.id).get("datos", "")
@@ -1502,9 +1653,11 @@ async def retiro_confirmar_cb(update, context):
 # ADMIN
 # ============================================================================
 async def admin_deposito_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     if q.from_user.id != ADMIN_ID:
-        await q.answer("Solo admin", show_alert=True); return
+        await q.answer("Solo admin", show_alert=True)
+        return
     _, accion, dep_id = q.data.split(":")
     dep_id = int(dep_id)
 
@@ -1518,17 +1671,22 @@ async def admin_deposito_cb(update, context):
                  datetime.now().isoformat(), dep_id))
             row = cur.fetchone()
         if not row:
-            await q.answer("Ya procesado", show_alert=True); return
+            await q.answer("Ya procesado", show_alert=True)
+            return
         uid = row[0]
         try:
             await context.bot.send_message(chat_id=uid,
                 text=f"❌ Depósito #{dep_id} rechazado.\n\nContacta a soporte.",
                 parse_mode="HTML")
-        except: pass
-        try: await q.edit_message_caption(caption=f"❌ Depósito #{dep_id} RECHAZADO", parse_mode="HTML")
-        except:
-            try: await q.edit_message_text(f"❌ Depósito #{dep_id} RECHAZADO", parse_mode="HTML")
-            except: pass
+        except Exception:
+            pass
+        try:
+            await q.edit_message_caption(caption=f"❌ Depósito #{dep_id} RECHAZADO", parse_mode="HTML")
+        except Exception:
+            try:
+                await q.edit_message_text(f"❌ Depósito #{dep_id} RECHAZADO", parse_mode="HTML")
+            except Exception:
+                pass
         return
 
     with get_conn() as conn:
@@ -1537,14 +1695,16 @@ async def admin_deposito_cb(update, context):
             WHERE id=%s AND estado='pendiente' FOR UPDATE""", (dep_id,))
         row = cur.fetchone()
     if not row:
-        await q.answer("Ya procesado", show_alert=True); return
+        await q.answer("Ya procesado", show_alert=True)
+        return
     uid, monto = row
     monto = float(monto)
 
     ok, nuevo_balance, err = aplicar_transaccion(uid, "deposito", monto,
                                                   referencia=f"deposito:{dep_id}")
     if not ok:
-        await q.answer(f"Error: {err}", show_alert=True); return
+        await q.answer(f"Error: {err}", show_alert=True)
+        return
 
     with get_conn() as conn:
         conn.cursor().execute("""UPDATE depositos SET estado='aprobado',
@@ -1559,19 +1719,25 @@ async def admin_deposito_cb(update, context):
                  f"💼 Saldo: <b>{float(nuevo_balance):.2f} CUP</b>\n\n"
                  f"¡Ya puedes apostar! ⚽",
             parse_mode="HTML")
-    except: pass
+    except Exception:
+        pass
 
-    try: await q.edit_message_caption(
-        caption=f"✅ Depósito #{dep_id} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
-    except:
-        try: await q.edit_message_text(f"✅ Depósito #{dep_id} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
-        except: pass
+    try:
+        await q.edit_message_caption(
+            caption=f"✅ Depósito #{dep_id} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
+    except Exception:
+        try:
+            await q.edit_message_text(f"✅ Depósito #{dep_id} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
+        except Exception:
+            pass
 
 
 async def admin_retiro_cb(update, context):
-    q = update.callback_query; await q.answer()
+    q = update.callback_query
+    await q.answer()
     if q.from_user.id != ADMIN_ID:
-        await q.answer("Solo admin", show_alert=True); return
+        await q.answer("Solo admin", show_alert=True)
+        return
     _, accion, rid = q.data.split(":")
     rid = int(rid)
 
@@ -1585,15 +1751,19 @@ async def admin_retiro_cb(update, context):
                  datetime.now().isoformat(), rid))
             row = cur.fetchone()
         if not row:
-            await q.answer("Ya procesado", show_alert=True); return
+            await q.answer("Ya procesado", show_alert=True)
+            return
         uid = row[0]
         try:
             await context.bot.send_message(chat_id=uid,
                 text=f"❌ Retiro #{rid} rechazado.\n\nContacta a soporte.",
                 parse_mode="HTML")
-        except: pass
-        try: await q.edit_message_text(f"❌ Retiro #{rid} RECHAZADO", parse_mode="HTML")
-        except: pass
+        except Exception:
+            pass
+        try:
+            await q.edit_message_text(f"❌ Retiro #{rid} RECHAZADO", parse_mode="HTML")
+        except Exception:
+            pass
         return
 
     with get_conn() as conn:
@@ -1602,14 +1772,16 @@ async def admin_retiro_cb(update, context):
             WHERE id=%s AND estado='pendiente' FOR UPDATE""", (rid,))
         row = cur.fetchone()
     if not row:
-        await q.answer("Ya procesado", show_alert=True); return
+        await q.answer("Ya procesado", show_alert=True)
+        return
     uid, monto = row
     monto = float(monto)
 
     ok, nuevo_balance, err = aplicar_transaccion(uid, "retiro", monto,
                                                   referencia=f"retiro:{rid}")
     if not ok:
-        await q.answer(f"Error: {err}", show_alert=True); return
+        await q.answer(f"Error: {err}", show_alert=True)
+        return
 
     with get_conn() as conn:
         conn.cursor().execute("""UPDATE retiros SET estado='aprobado',
@@ -1624,10 +1796,13 @@ async def admin_retiro_cb(update, context):
                  f"💼 Saldo: <b>{float(nuevo_balance):.2f} CUP</b>\n\n"
                  f"El admin te transferirá manualmente.",
             parse_mode="HTML")
-    except: pass
+    except Exception:
+        pass
 
-    try: await q.edit_message_text(f"✅ Retiro #{rid} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
-    except: pass
+    try:
+        await q.edit_message_text(f"✅ Retiro #{rid} APROBADO · {monto:.2f} CUP", parse_mode="HTML")
+    except Exception:
+        pass
 
 
 # ============================================================================
@@ -1643,7 +1818,8 @@ async def job_liquidar_apuestas(context):
                 WHERE estado='pendiente' AND match_id IS NOT NULL LIMIT 100""")
             rows = cur.fetchall()
     except Exception as e:
-        log(f"❌ job liquidar: {e}"); return
+        log(f"❌ job liquidar: {e}")
+        return
 
     proc = 0
     for bid, uid, mid, mkt, sel, cuota, stake, loc, vis in rows:
@@ -1657,7 +1833,8 @@ async def job_liquidar_apuestas(context):
         try:
             ok = verificar_seleccion(mkt, sel, fh, fa)
         except Exception as e:
-            log(f"⚠️ verificar {bid}: {e}"); continue
+            log(f"⚠️ verificar {bid}: {e}")
+            continue
 
         ganancia = Decimal(str(stake)) * Decimal(str(cuota))
         nuevo_estado = "ganada" if ok else "perdida"
@@ -1688,7 +1865,8 @@ async def job_liquidar_apuestas(context):
                          f"📊 Resultado: <b>{fh}-{fa}</b>\n\n"
                          f"Sigue intentándolo. ⚽",
                     parse_mode="HTML")
-        except: pass
+        except Exception:
+            pass
         proc += 1
         await asyncio.sleep(0.3)
     log(f"✅ Job liquidación: {proc} procesadas")
@@ -1698,7 +1876,8 @@ async def job_liquidar_apuestas(context):
 # COMANDOS EXTRA
 # ============================================================================
 async def cmd_admin(update, context):
-    if update.effective_user.id != ADMIN_ID: return
+    if update.effective_user.id != ADMIN_ID:
+        return
     with get_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*), COALESCE(SUM(monto),0) FROM depositos WHERE estado='pendiente'")
@@ -1735,7 +1914,7 @@ async def cmd_whoami(update, context):
 
 
 # ============================================================================
-# /DIAGODDS — Diagnóstico de The Odds API (solo admin)
+# /DIAGODDS — Diagnóstico de The Odds API
 # ============================================================================
 async def cmd_diagodds(update, context):
     if update.effective_user.id != ADMIN_ID:
@@ -1743,7 +1922,7 @@ async def cmd_diagodds(update, context):
 
     await update.message.reply_text("🔍 Probando The Odds API...")
 
-    BASE = "https://api.the-odds-api.com/v4"
+    BASE_URL = "https://api.the-odds-api.com/v4"
     LIGA = "soccer_italy_serie_a"
     key = ODDS_API_KEY
 
@@ -1762,7 +1941,7 @@ async def cmd_diagodds(update, context):
 
     for nombre, params in tests:
         try:
-            r = requests.get(f"{BASE}/sports/{LIGA}/odds", params=params, timeout=20)
+            r = requests.get(f"{BASE_URL}/sports/{LIGA}/odds", params=params, timeout=20)
         except Exception as e:
             lineas.append(f"[{nombre}] RED ERROR: {e}")
             continue
@@ -1774,11 +1953,13 @@ async def cmd_diagodds(update, context):
                 if data:
                     casas = " · casas: " + str([b['key'] for b in data[0].get('bookmakers', [])][:8])
                 lineas.append(f"[{nombre}] ✅ 200 · {len(data)} partidos{casas}")
-            except:
+            except Exception:
                 lineas.append(f"[{nombre}] ✅ 200 · body: {r.text[:100]}")
         else:
-            try: body = r.json()
-            except: body = r.text[:200]
+            try:
+                body = r.json()
+            except Exception:
+                body = r.text[:200]
             lineas.append(f"[{nombre}] ❌ {r.status_code} · {body}")
 
         await asyncio.sleep(0.3)
@@ -1787,12 +1968,16 @@ async def cmd_diagodds(update, context):
     for i in range(0, len(texto), 4000):
         await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
 
+
+# ============================================================================
+# /DIAGMATCHES — Lista partidos con cuotas de Pinnacle
+# ============================================================================
 async def cmd_diagmatches(update, context):
     if update.effective_user.id != ADMIN_ID:
         return
     await update.message.reply_text("🔍 Listando partidos con cuotas de Pinnacle...")
 
-    BASE = "https://api.the-odds-api.com/v4"
+    BASE_URL = "https://api.the-odds-api.com/v4"
     ligas = {
         "soccer_spain_la_liga": "🇪🇸 La Liga",
         "soccer_epl": "🏴 Premier League",
@@ -1805,7 +1990,7 @@ async def cmd_diagmatches(update, context):
     for liga_key, liga_nombre in ligas.items():
         try:
             r = requests.get(
-                f"{BASE}/sports/{liga_key}/odds",
+                f"{BASE_URL}/sports/{liga_key}/odds",
                 params={
                     "apiKey": ODDS_API_KEY,
                     "regions": "eu",
@@ -1832,18 +2017,23 @@ async def cmd_diagmatches(update, context):
     texto = "\n".join(lineas) if lineas else "Sin datos"
     for i in range(0, len(texto), 4000):
         await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
+
+
 # ============================================================================
 # MAIN
 # ============================================================================
 def main():
     if not TELEGRAM_TOKEN:
-        log("❌ Faltan tokens"); return
+        log("❌ Faltan tokens")
+        return
     if not DATABASE_URL:
-        log("❌ Falta DATABASE_URL"); return
+        log("❌ Falta DATABASE_URL")
+        return
     if not ODDS_API_KEY:
         log("⚠️ Falta ODDS_API_KEY — las cuotas no estarán disponibles")
 
-    init_pool(); init_db()
+    init_pool()
+    init_db()
     init_llm()
 
     log(f"👑 Admin ID: {ADMIN_ID}")
@@ -1857,11 +2047,13 @@ def main():
 
     app.add_handler(MessageHandler(filters.ALL, auth_middleware), group=-1)
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
+
     for cmd, fn in [("start", cmd_start), ("menu", cmd_menu),
                     ("terminos", cmd_terminos), ("whoami", cmd_whoami),
                     ("admin", cmd_admin), ("diagodds", cmd_diagodds),
                     ("diagmatches", cmd_diagmatches)]:
-    app.add_handler(CommandHandler(cmd, fn))
+        app.add_handler(CommandHandler(cmd, fn))
+
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(menu_main_cb, pattern="^menu:main$"))
 
