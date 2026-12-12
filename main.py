@@ -7,7 +7,7 @@
 - Wallet: transaccional en Postgres
 - Depósitos: captura → grupo admin → aprobar/rechazar
 - Liquidación: automática al finalizar partido
-- Soporte: IA Gemini con contexto del usuario
+- Soporte: IA Gemini con contexto del usuar
 """
 
 import os, asyncio, time, json, math, threading, unicodedata, re
