@@ -1751,12 +1751,7 @@ async def cmd_whoami(update, context):
         f"🔑 {rol}\n💼 Saldo: <b>{float(balance):.2f} CUP</b>\n"
         f"🔒 Bloqueado: {'Sí' if bloqueado else 'No'}",
         parse_mode="HTML")
-
-
-# ============================================================================
-# MAIN
-# ============================================================================
-async def cmd_diagodds(update, context):
+  async def cmd_diagodds(update, context):
     """Diagnóstico de The Odds API. Solo admin."""
     if update.effective_user.id != ADMIN_ID:
         return
@@ -1806,6 +1801,12 @@ async def cmd_diagodds(update, context):
     texto = "\n".join(lineas)
     for i in range(0, len(texto), 4000):
         await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
+
+
+
+# ============================================================================
+# MAIN
+# ============================================================================
 
 def main():
     if not TELEGRAM_TOKEN:
