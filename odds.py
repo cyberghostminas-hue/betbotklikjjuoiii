@@ -1862,7 +1862,7 @@ def main():
                  ("terminos", cmd_terminos), ("whoami", cmd_whoami),
                  ("admin", cmd_admin), ("diagodds", cmd_diagodds),
                  ("diagmatches", cmd_diagmatches)]:
-    app.add_handler(CommandHandler(cmd, fn))
+     app.add_handler(CommandHandler(cmd, fn):
 
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(menu_main_cb, pattern="^menu:main$"))
