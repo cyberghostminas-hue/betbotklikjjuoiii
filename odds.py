@@ -5,9 +5,10 @@
 - Cuotas: The Odds API — SOLO Pinnacle, región EU
 - Datos: Football-Data.org
 - Wallet transaccional en Postgres
-- Depósitos por captura → grupo admin → aprob/rechazar
+- Depósitos por captura → grupo admin → aprobar/rechazar
 - Liquidación automática al finalizar partido
 - Soporte IA con contexto del usuario
+- /diagodds: diagnóstico de The Odds API (solo admin)
 """
 
 import os, asyncio, time, json, math, threading, unicodedata, re
@@ -23,7 +24,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                             MessageHandler, ContextTypes, ApplicationHandlerStop, filters)
 
-# Cargar .env ANTES de leer variables (crítico para ODDS_API_KEY / CASA_MARGEN)
+# Cargar .env ANTES de leer variables
 load_dotenv()
 
 # IA (opcional)
@@ -38,7 +39,6 @@ except ImportError:
 # CONFIG
 # ============================================================================
 def _env(key, default=""):
-    """Lee variable de entorno y la limpia (sin espacios, tabs, \r, \n)."""
     v = os.getenv(key, default)
     if v is None: return default
     return v.strip().replace("\t", "").replace("\r", "").replace("\n", "")
@@ -60,12 +60,10 @@ RETIRO_MIN = float(_env("RETIRO_MIN", "100"))
 APUESTA_MIN = float(_env("APUESTA_MIN", "10"))
 APUESTA_MAX = float(_env("APUESTA_MAX", "5000"))
 
-# Beta cerrada
 _beta_raw = _env("BETA_WHITELIST", "")
 BETA_WHITELIST = {int(x) for x in _beta_raw.split(",") if x.strip().isdigit()}
 BETA_CERRADA = bool(BETA_WHITELIST)
 
-# Reglas
 VERIFICAR_INTERVALO_MIN = 5
 TTL_FIXTURES = 1800
 TTL_ESTADO_PARTIDO = 60
@@ -79,16 +77,13 @@ _llm_model = None
 
 
 # ============================================================================
-# THE ODDS API — SOLO PINNACLE, REGIÓN EU
+# THE ODDS API
 # ============================================================================
 ODDS_BASE = "https://api.the-odds-api.com/v4"
 CASA_MARGEN = float(_env("CASA_MARGEN", "0.05"))
 
-# SOLO Pinnacle, SOLO región EU (una sola región para evitar 422)
 ODDS_REGION = "eu"
 ODDS_BOOKMAKER = "pinnacle"
-
-# Mercado base. Si da 422, se reintenta solo con h2h
 ODDS_MERCADOS = "h2h,totals"
 ODDS_MERCADOS_FALLBACK = "h2h"
 
@@ -181,7 +176,6 @@ def cuota_con_margen(cuota_ancla, margen=CASA_MARGEN):
 
 
 def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
-    """Extrae cuotas de un bookmaker (asumimos Pinnacle)."""
     out = {}
     if not casa_bm: return out
     for market in casa_bm.get("markets", []):
@@ -216,14 +210,10 @@ def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
 
 
 def _odds_request(url, params):
-    """Hace la petición a The Odds API y devuelve (data, error_msg).
-    Loguea el cuerpo del error para diagnóstico.
-    """
     try:
         r = requests.get(url, params=params, timeout=20)
     except Exception as e:
         return None, f"red: {e}"
-
     if r.status_code == 200:
         return r.json(), None
     if r.status_code == 401:
@@ -240,12 +230,6 @@ def _odds_request(url, params):
 
 
 def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set):
-    """
-    Obtiene cuotas de Pinnacle (región EU) para un partido.
-    1) Intenta con h2h,totals.
-    2) Si da 422, reintenta con h2h solo.
-    Devuelve {"casa_ancla": "pinnacle", "cuotas": {...}, "cuotas_raw": {...}} o None.
-    """
     if not ODDS_API_KEY:
         log("⚠️ Odds API: sin ODDS_API_KEY")
         return None
@@ -268,17 +252,15 @@ def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set
 
     url = f"{ODDS_BASE}/sports/{liga_odds}/odds"
 
-    # Intento 1: h2h + totals
     base_params = {
         "apiKey": ODDS_API_KEY,
         "regions": ODDS_REGION,
         "markets": ODDS_MERCADOS,
-        "bookmakers": ODDS_BOOKMAKER,   # solo Pinnacle
+        "bookmakers": ODDS_BOOKMAKER,
         "oddsFormat": "decimal",
     }
     data, err = _odds_request(url, base_params)
 
-    # Intento 2: si 422, solo h2h
     if data is None and err and err.startswith("422"):
         log(f"⚠️ 422 con markets={ODDS_MERCADOS}, reintentando solo h2h → {err}")
         base_params["markets"] = ODDS_MERCADOS_FALLBACK
@@ -300,7 +282,6 @@ def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set
         if not _nombres_coinciden(home_norm, api_home): continue
         if not _nombres_coinciden(away_norm, api_away): continue
 
-        # Buscar Pinnacle
         bms = match.get("bookmakers", [])
         pinn = next((bm for bm in bms if bm.get("key") == ODDS_BOOKMAKER), None)
         if not pinn:
@@ -1751,8 +1732,12 @@ async def cmd_whoami(update, context):
         f"🔑 {rol}\n💼 Saldo: <b>{float(balance):.2f} CUP</b>\n"
         f"🔒 Bloqueado: {'Sí' if bloqueado else 'No'}",
         parse_mode="HTML")
-  async def cmd_diagodds(update, context):
-    """Diagnóstico de The Odds API. Solo admin."""
+
+
+# ============================================================================
+# /DIAGODDS — Diagnóstico de The Odds API (solo admin)
+# ============================================================================
+async def cmd_diagodds(update, context):
     if update.effective_user.id != ADMIN_ID:
         return
 
@@ -1803,11 +1788,9 @@ async def cmd_whoami(update, context):
         await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
 
 
-
 # ============================================================================
 # MAIN
 # ============================================================================
-
 def main():
     if not TELEGRAM_TOKEN:
         log("❌ Faltan tokens"); return
@@ -1832,9 +1815,8 @@ def main():
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
 
     for cmd, fn in [("start", cmd_start), ("menu", cmd_menu),
-                 ("terminos", cmd_terminos), ("whoami", cmd_whoami),
-                 ("admin", cmd_admin), ("diagodds", cmd_diagodds)]:
-    app.add_handler(CommandHandler(cmd, fn))
+                     ("terminos", cmd_terminos), ("whoami", cmd_whoami),
+                     ("admin", cmd_admin), ("diagodds", cmd_diagodds)]:
         app.add_handler(CommandHandler(cmd, fn))
 
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
