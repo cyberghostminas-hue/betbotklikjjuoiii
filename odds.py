@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-🏆 MaxStats Casa de Apuestas — Beta 1.0 (todo en un solo archivo)
-- Cuotas: The Odds API — SOLO Pinnacle, región EU
+🏆 MaxStats Casa de Apuestas — Beta 1.0
+- Cuotas: Pinnacle (The Odds API) + modelo propio MonteCarlo (Dixon-Coles)
 - Datos: Football-Data.org
 - Wallet transaccional en Postgres
-- Depósitos por captura → grupo admin → aprobar/rechazar
-- Liquidación automática al finalizar partido
-- Soporte IA con contexto del usuario
-- /diagodds: diagnóstico de The Odds API
-- /diagmatches: lista partidos con cuotas de Pinnacle
+- Depósitos por captura → grupo admin
+- Liquidación automática
+- UI en rejilla 2/3 columnas
+- /diagodds y /diagmatches para diagnóstico
 """
 
-import os, asyncio, time, json, math, threading, unicodedata, re
-from io import BytesIO
+import os, asyncio, time, json, math, threading, unicodedata, random
 from datetime import datetime, date, timedelta
 from contextlib import contextmanager
 from decimal import Decimal
+import numpy as np
 import requests
 import psycopg2
 from psycopg2 import pool
@@ -66,7 +65,9 @@ BETA_CERRADA = bool(BETA_WHITELIST)
 
 VERIFICAR_INTERVALO_MIN = 5
 TTL_FIXTURES = 1800
+TTL_TEAM_MATCHES = 7200
 TTL_ESTADO_PARTIDO = 60
+TTL_MODELO = 1800
 
 BASE = "https://api.football-data.org/v4"
 HEADERS_FD = {"X-Auth-Token": FD_KEY} if FD_KEY else {}
@@ -75,18 +76,15 @@ _last_call = 0.0
 _pool = None
 _llm_model = None
 
+# === MODELO MONTE CARLO ===
+RHO_DC = -0.13
+N_SIMULACIONES = 20000
+CASA_MARGEN = float(_env("CASA_MARGEN", "0.06"))  # 6% margen casa para cuotas propias
+
 
 # ============================================================================
-# THE ODDS API
+# LIGAS
 # ============================================================================
-ODDS_BASE = "https://api.the-odds-api.com/v4"
-CASA_MARGEN = float(_env("CASA_MARGEN", "0.05"))
-
-ODDS_REGION = "eu"
-ODDS_BOOKMAKER = "pinnacle"
-ODDS_MERCADOS = "h2h,totals"
-ODDS_MERCADOS_FALLBACK = "h2h"
-
 LIGAS_ODDS = {
     "2014": "soccer_spain_la_liga",
     "2021": "soccer_epl",
@@ -102,9 +100,67 @@ LIGAS_ODDS = {
     "2152": "soccer_usa_mls",
 }
 
+ODDS_REGION = "eu"
+ODDS_BOOKMAKER = "pinnacle"
+ODDS_MERCADOS = "h2h,totals"
+ODDS_MERCADOS_FALLBACK = "h2h"
 TTL_CUOTAS = 1800
 
 
+# ============================================================================
+# UTILIDADES
+# ============================================================================
+def log(msg):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def esc(t):
+    if t is None:
+        return ""
+    return str(t).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
+def code(t):
+    return f"<code>{t}</code>"
+
+
+def poisson_pmf(k, lam):
+    if lam <= 0:
+        return 1.0 if k == 0 else 0.0
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def prob_a_cuota(p, margen=CASA_MARGEN):
+    """Convierte probabilidad (0-100) a cuota con margen de casa."""
+    if p is None or p <= 0.1:
+        return 50.00
+    if p >= 99.5:
+        p = 99.5
+    cuota_justa = 100.0 / p
+    return round(max(1.01, cuota_justa * (1 - margen)), 2)
+
+
+def ajustar_fecha_mostrar(utc_iso):
+    try:
+        s = utc_iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        return (dt - timedelta(hours=4)).strftime("%d/%m %H:%M")
+    except Exception:
+        return "?"
+
+
+def ajustar_fecha_iso(utc_iso):
+    try:
+        s = utc_iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        return (dt - timedelta(hours=4)).strftime("%H:%M")
+    except Exception:
+        return "?"
+
+
+# ============================================================================
+# NORMALIZACIÓN DE NOMBRES
+# ============================================================================
 def _strip_accents(s):
     return ''.join(c for c in unicodedata.normalize('NFD', s)
                    if unicodedata.category(c) != 'Mn')
@@ -112,31 +168,22 @@ def _strip_accents(s):
 
 ALIASES = {
     'man utd': 'manchester united', 'man united': 'manchester united',
-    'manchester utd': 'manchester united', 'man city': 'manchester city',
-    'newcastle': 'newcastle united', 'newcastle utd': 'newcastle united',
+    'man city': 'manchester city', 'newcastle': 'newcastle united',
     'spurs': 'tottenham hotspur', 'tottenham': 'tottenham hotspur',
     'wolves': 'wolverhampton', 'west ham': 'west ham united',
-    'brighton': 'brighton hove albion',
-    'nottingham': 'nottingham forest', 'nottm forest': 'nottingham forest',
-    'barca': 'barcelona', 'barça': 'barcelona',
-    'atletico': 'atletico madrid', 'atleti': 'atletico madrid',
-    'betis': 'real betis', 'athletic': 'athletic bilbao', 'sociedad': 'real sociedad',
-    'inter': 'inter milan', 'internazionale': 'inter milan', 'inter de milan': 'inter milan',
-    'milan': 'ac milan', 'juve': 'juventus',
-    'bayern': 'bayern munich', 'bayern munchen': 'bayern munich',
-    'dortmund': 'borussia dortmund', 'bvb': 'borussia dortmund',
-    'leverkusen': 'bayer leverkusen',
-    'gladbach': 'borussia monchengladbach', 'monchengladbach': 'borussia monchengladbach',
-    'frankfurt': 'eintracht frankfurt', 'wolfsburg': 'vfl wolfsburg', 'stuttgart': 'vfb stuttgart',
-    'psg': 'paris saint germain', 'paris sg': 'paris saint germain',
-    'marseille': 'olympique marseille', 'om': 'olympique marseille',
-    'lyon': 'olympique lyonnais', 'ol': 'olympique lyonnais', 'monaco': 'as monaco',
-    'sporting': 'sporting cp', 'sporting lisboa': 'sporting cp',
-    'porto': 'fc porto', 'benfica': 'sl benfica', 'braga': 'sc braga',
-    'psv': 'psv eindhoven',
-    'sassuolo calcio': 'sassuolo',
-    'us lecce': 'lecce',
-    'us sassuolo': 'sassuolo',
+    'brighton': 'brighton hove albion', 'nottm forest': 'nottingham forest',
+    'barca': 'barcelona', 'atleti': 'atletico madrid', 'betis': 'real betis',
+    'athletic': 'athletic bilbao', 'sociedad': 'real sociedad',
+    'inter': 'inter milan', 'milan': 'ac milan', 'juve': 'juventus',
+    'bayern': 'bayern munich', 'dortmund': 'borussia dortmund',
+    'bvb': 'borussia dortmund', 'leverkusen': 'bayer leverkusen',
+    'gladbach': 'borussia monchengladbach', 'frankfurt': 'eintracht frankfurt',
+    'wolfsburg': 'vfl wolfsburg', 'stuttgart': 'vfb stuttgart',
+    'psg': 'paris saint germain', 'marseille': 'olympique marseille',
+    'lyon': 'olympique lyonnais', 'monaco': 'as monaco',
+    'sporting': 'sporting cp', 'porto': 'fc porto', 'benfica': 'sl benfica',
+    'braga': 'sc braga', 'psv': 'psv eindhoven',
+    'sassuolo calcio': 'sassuolo', 'us lecce': 'lecce', 'us sassuolo': 'sassuolo',
 }
 
 
@@ -177,13 +224,155 @@ def _nombres_coinciden(a, b):
     return False
 
 
-def cuota_con_margen(cuota_ancla, margen=CASA_MARGEN):
-    if not cuota_ancla or cuota_ancla <= 1:
-        return None
-    return round(cuota_ancla * (1 - margen), 2)
+# ============================================================================
+# MODELO DIXON-COLES + MONTECARLO
+# ============================================================================
+class ModeloMonteCarlo:
+    """Genera cuotas para todos los mercados de goles."""
+
+    def __init__(self, n=N_SIMULACIONES):
+        self.n = n
+
+    @staticmethod
+    def _dc_matrix(lam_l, lam_v, rho=RHO_DC, maxg=8):
+        pl = np.array([poisson_pmf(i, lam_l) for i in range(maxg + 1)])
+        pv = np.array([poisson_pmf(i, lam_v) for i in range(maxg + 1)])
+        P = np.outer(pl, pv)
+        # Corrección Dixon-Coles
+        P[0, 0] *= (1 - lam_l * lam_v * rho)
+        P[0, 1] *= (1 + lam_l * rho)
+        P[1, 0] *= (1 + lam_v * rho)
+        P[1, 1] *= (1 - rho)
+        P = np.clip(P, 0, None)
+        s = P.sum()
+        return P / s if s > 0 else np.ones_like(P) / P.size
+
+    def ejecutar(self, stats_local, stats_visitante, factor_localia=0.45):
+        """
+        stats_local / stats_visitante: dicts con:
+          - goles_favor, goles_contra (promedios)
+          - gf_local / gc_local (solo para local)
+          - gf_visit / gc_visit (solo para visitante)
+          - factor_forma (0-1)
+          - factor_posicion (0-1)
+        """
+        sl = stats_local
+        sv = stats_visitante
+
+        # xG base: 58% propio ataque + 42% defensa rival
+        xg_l = sl.get('goles_favor', 1.3) * 0.58 + sv.get('goles_contra', 1.3) * 0.42 + 0.10
+        xg_v = sv.get('goles_favor', 1.1) * 0.58 + sl.get('goles_contra', 1.1) * 0.42 + 0.10
+
+        # Factor forma
+        ff_l = sl.get('factor_forma', 0.5)
+        ff_v = sv.get('factor_forma', 0.5)
+        xg_l *= (0.75 + ff_l * 0.50)
+        xg_v *= (0.75 + ff_v * 0.50)
+
+        # Factor posición
+        if 'factor_posicion' in sl:
+            xg_l *= (0.88 + sl['factor_posicion'] * 0.24)
+        if 'factor_posicion' in sv:
+            xg_v *= (0.88 + sv['factor_posicion'] * 0.24)
+
+        # Específicos local/visitante
+        if 'gf_local' in sl and sl['gf_local'] > 0:
+            xg_l = (xg_l + sl['gf_local'] * 0.5) / 1.5
+        if 'gf_visit' in sv and sv['gf_visit'] > 0:
+            xg_v = (xg_v + sv['gf_visit'] * 0.5) / 1.5
+
+        # Ventaja de jugar en casa
+        xg_l *= (1 + factor_localia * 0.10)
+
+        # Clamps
+        xg_l = max(0.25, min(4.0, xg_l))
+        xg_v = max(0.25, min(4.0, xg_v))
+
+        # Simulación
+        P = self._dc_matrix(xg_l, xg_v)
+        flat = P.flatten()
+        idx = np.random.choice(len(flat), size=self.n, p=flat)
+        ft_l, ft_v = np.unravel_index(idx, P.shape)
+
+        return self._calcular_mercados(ft_l, ft_v, xg_l, xg_v)
+
+    def _calcular_mercados(self, ft_l, ft_v, xg_l, xg_v):
+        """Devuelve dict con probabilidades (0-100) de todos los mercados."""
+        ft_t = ft_l + ft_v
+
+        def pct(arr):
+            return float(np.mean(arr)) * 100
+
+        probs = {
+            # 1X2
+            '1': pct(ft_l > ft_v),
+            'X': pct(ft_l == ft_v),
+            '2': pct(ft_l < ft_v),
+            # Doble oportunidad
+            '1X': pct(ft_l >= ft_v),
+            '12': pct(ft_l != ft_v),
+            'X2': pct(ft_l <= ft_v),
+            # BTTS
+            'btts_si': pct((ft_l > 0) & (ft_v > 0)),
+            'btts_no': pct((ft_l == 0) | (ft_v == 0)),
+            # Total goles
+            'over_05': pct(ft_t > 0.5), 'under_05': pct(ft_t < 0.5),
+            'over_15': pct(ft_t > 1.5), 'under_15': pct(ft_t < 1.5),
+            'over_25': pct(ft_t > 2.5), 'under_25': pct(ft_t < 2.5),
+            'over_35': pct(ft_t > 3.5), 'under_35': pct(ft_t < 3.5),
+            'over_45': pct(ft_t > 4.5), 'under_45': pct(ft_t < 4.5),
+            'over_55': pct(ft_t > 5.5), 'under_55': pct(ft_t < 5.5),
+            # Goles local
+            'local_over_05': pct(ft_l > 0.5), 'local_under_05': pct(ft_l < 0.5),
+            'local_over_15': pct(ft_l > 1.5), 'local_under_15': pct(ft_l < 1.5),
+            'local_over_25': pct(ft_l > 2.5), 'local_under_25': pct(ft_l < 2.5),
+            # Goles visitante
+            'visit_over_05': pct(ft_v > 0.5), 'visit_under_05': pct(ft_v < 0.5),
+            'visit_over_15': pct(ft_v > 1.5), 'visit_under_15': pct(ft_v < 1.5),
+            'visit_over_25': pct(ft_v > 2.5), 'visit_under_25': pct(ft_v < 2.5),
+            # DNB
+            'dnb_local': pct(ft_l > ft_v) / max(pct(ft_l != ft_v) / 100, 0.001),
+            'dnb_visit': pct(ft_v > ft_l) / max(pct(ft_l != ft_v) / 100, 0.001),
+            # Hándicap -1
+            'ah_l_m1': pct((ft_l - ft_v) >= 2),
+            'ah_v_m1': pct((ft_v - ft_l) >= 2),
+            # Win to nil
+            'win_nil_local': pct((ft_l > 0) & (ft_v == 0)),
+            'win_nil_visit': pct((ft_v > 0) & (ft_l == 0)),
+            # Meta
+            'xg_local': float(xg_l),
+            'xg_visitante': float(xg_v),
+            'xg_total': float(xg_l + xg_v),
+            'goles_total_medio': float(np.mean(ft_t)),
+        }
+        return probs
+
+
+# ============================================================================
+# THE ODDS API (Pinnacle)
+# ============================================================================
+def _odds_request(url, params):
+    try:
+        r = requests.get(url, params=params, timeout=20)
+    except Exception as e:
+        return None, f"red: {e}"
+    if r.status_code == 200:
+        return r.json(), None
+    if r.status_code == 401:
+        return None, "401 key inválida"
+    if r.status_code == 429:
+        return None, "429 rate limit"
+    if r.status_code == 422:
+        try:
+            body = r.json()
+            return None, f"422 {body}"
+        except Exception:
+            return None, f"422 {r.text[:300]}"
+    return None, f"{r.status_code} {r.text[:300]}"
 
 
 def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
+    """Extrae solo 1X2 y O/U 2.5 de Pinnacle. Lo demás lo pone el modelo."""
     out = {}
     if not casa_bm:
         return out
@@ -208,90 +397,48 @@ def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
                 name = (o.get("name") or "").lower()
                 if not price or point is None:
                     continue
-                if point == 1.5:
-                    if "over" in name:
-                        out["over_15"] = price
-                    elif "under" in name:
-                        out["under_15"] = price
-                elif point == 2.5:
+                if point == 2.5:
                     if "over" in name:
                         out["over_25"] = price
                     elif "under" in name:
                         out["under_25"] = price
-                elif point == 3.5:
-                    if "over" in name:
-                        out["over_35"] = price
-                    elif "under" in name:
-                        out["under_35"] = price
     return out
 
 
-def _odds_request(url, params):
-    try:
-        r = requests.get(url, params=params, timeout=20)
-    except Exception as e:
-        return None, f"red: {e}"
-    if r.status_code == 200:
-        return r.json(), None
-    if r.status_code == 401:
-        return None, "401 key inválida"
-    if r.status_code == 429:
-        return None, "429 rate limit"
-    if r.status_code == 422:
-        try:
-            body = r.json()
-            return None, f"422 {body}"
-        except Exception:
-            return None, f"422 {r.text[:300]}"
-    return None, f"{r.status_code} {r.text[:300]}"
-
-
-def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set):
+def obtener_cuotas_pinnacle(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set):
+    """Devuelve dict con 1, X, 2, over_25, under_25 de Pinnacle (con margen) o None."""
     if not ODDS_API_KEY:
-        log("⚠️ Odds API: sin ODDS_API_KEY")
         return None
-
     liga_odds = LIGAS_ODDS.get(liga_fd)
     if not liga_odds:
-        log(f"⚠️ Odds: liga {liga_fd} no mapeada")
         return None
 
     home_norm = _normalizar_nombre(equipo_local)
     away_norm = _normalizar_nombre(equipo_visitante)
     if not home_norm or not away_norm:
-        log(f"⚠️ Odds: nombres vacíos ({equipo_local!r}, {equipo_visitante!r})")
         return None
 
-    cache_key = f"odds_{liga_odds}_{home_norm}_{away_norm}"
+    cache_key = f"odds_pinnacle_{liga_odds}_{home_norm}_{away_norm}"
     cached = cache_get(cache_key, TTL_CUOTAS)
     if cached is not None:
         return cached
 
-    url = f"{ODDS_BASE}/sports/{liga_odds}/odds"
-
-    base_params = {
+    url = f"https://api.the-odds-api.com/v4/sports/{liga_odds}/odds"
+    params = {
         "apiKey": ODDS_API_KEY,
         "regions": ODDS_REGION,
         "markets": ODDS_MERCADOS,
         "bookmakers": ODDS_BOOKMAKER,
         "oddsFormat": "decimal",
     }
-    data, err = _odds_request(url, base_params)
+    data, err = _odds_request(url, params)
 
     if data is None and err and err.startswith("422"):
-        log(f"⚠️ 422 con markets={ODDS_MERCADOS}, reintentando solo h2h → {err}")
-        base_params["markets"] = ODDS_MERCADOS_FALLBACK
-        data, err = _odds_request(url, base_params)
+        params["markets"] = ODDS_MERCADOS_FALLBACK
+        data, err = _odds_request(url, params)
 
-    if data is None:
-        log(f"❌ Odds API fallo: {err}")
+    if data is None or not data:
         return None
-
-    if not data:
-        log(f"📭 Odds: 0 partidos en {liga_odds} para {equipo_local} vs {equipo_visitante}")
-        return None
-
-    log(f"🔎 Odds: {len(data)} partidos en {liga_odds}, buscando '{home_norm}' vs '{away_norm}'")
 
     for match in data:
         api_home = _normalizar_nombre(match.get("home_team", ""))
@@ -304,133 +451,410 @@ def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set
         bms = match.get("bookmakers", [])
         pinn = next((bm for bm in bms if bm.get("key") == ODDS_BOOKMAKER), None)
         if not pinn:
-            log(f"⚠️ {equipo_local} vs {equipo_visitante}: sin Pinnacle "
-                f"(casas: {[b.get('key') for b in bms]})")
             continue
 
-        cuotas_raw = _extraer_cuotas_pinnacle(pinn, home_norm, away_norm)
-        if not cuotas_raw:
-            log(f"⚠️ {equipo_local} vs {equipo_visitante}: Pinnacle sin cuotas extraíbles")
+        raw = _extraer_cuotas_pinnacle(pinn, home_norm, away_norm)
+        if not raw:
             continue
 
-        cuotas_finales = {}
-        for k, v in cuotas_raw.items():
-            c = cuota_con_margen(v)
-            if c:
-                cuotas_finales[k] = c
+        # Aplicar margen de casa a las cuotas de Pinnacle
+        finales = {}
+        for k, v in raw.items():
+            if v and v > 1:
+                finales[k] = round(v * (1 - CASA_MARGEN), 2)
 
-        if not cuotas_finales:
-            continue
+        cache_set(cache_key, finales)
+        log(f"💰 Pinnacle: {equipo_local} vs {equipo_visitante} → {list(finales.keys())}")
+        return finales
 
-        result = {
-            "casa_ancla": ODDS_BOOKMAKER,
-            "cuotas": cuotas_finales,
-            "cuotas_raw": cuotas_raw,
-        }
-        cache_set(cache_key, result)
-        log(f"💰 Cuotas Pinnacle: {equipo_local} vs {equipo_visitante} → {list(cuotas_finales.keys())}")
-        return result
-
-    log(f"📭 {equipo_local} vs {equipo_visitante}: no encontrado en la respuesta de la API")
     return None
 
 
-def listar_partidos_con_cuotas(liga_fd):
-    """Devuelve lista de partidos con cuotas de Pinnacle en la liga dada."""
-    liga_odds = LIGAS_ODDS.get(liga_fd)
-    if not liga_odds or not ODDS_API_KEY:
-        return []
+# ============================================================================
+# FOOTBALL-DATA (stats de equipo)
+# ============================================================================
+def _get_fd(endpoint, params=None, ttl=3600):
+    key = endpoint + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
+    c = cache_get(key, ttl)
+    if c is not None:
+        return c
+    global _last_call
+    d = time.time() - _last_call
+    if d < 6:
+        time.sleep(6 - d)
+
+    token = (FD_KEY or "").strip()
+    if not token:
+        raise Exception("FOOTBALL_DATA_KEY vacío")
+    headers = {"X-Auth-Token": token}
+
     try:
-        r = requests.get(
-            f"{ODDS_BASE}/sports/{liga_odds}/odds",
-            params={
-                "apiKey": ODDS_API_KEY,
-                "regions": ODDS_REGION,
-                "markets": "h2h",
-                "bookmakers": ODDS_BOOKMAKER,
-                "oddsFormat": "decimal",
-            },
-            timeout=15,
-        )
-        if r.status_code != 200:
-            return []
-        return [(m.get("home_team"), m.get("away_team")) for m in r.json()]
+        r = requests.get(f"{BASE}/{endpoint}", headers=headers, params=params, timeout=20)
+    except requests.RequestException as e:
+        raise Exception(f"Red: {e}")
+    _last_call = time.time()
+    if r.status_code == 429:
+        raise Exception("Rate limit")
+    if r.status_code != 200:
+        raise Exception(f"API {r.status_code}")
+    data = r.json()
+    cache_set(key, data)
+    return data
+
+
+def get_partidos_por_jornada(cid, limite=10):
+    hoy = date.today().isoformat()
+    try:
+        h = _get_fd(f"competitions/{cid}/matches",
+                    {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
+        ph = h.get('matches', [])
+        if ph:
+            ph.sort(key=lambda x: x['utcDate'])
+            return ph[:limite], "hoy"
     except Exception:
-        return []
+        pass
+    hasta = (date.today() + timedelta(days=90)).isoformat()
+    f = _get_fd(f"competitions/{cid}/matches",
+                {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
+    todos = f.get('matches', [])
+    futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
+    if not futuros:
+        return [], "sin partidos"
+    mds = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
+    if mds:
+        p = min(mds)
+        j = [m for m in futuros if m.get('matchday') == p]
+        j.sort(key=lambda x: x['utcDate'])
+        return j[:limite], f"jornada {p}"
+    futuros.sort(key=lambda x: x['utcDate'])
+    return futuros[:limite], "próximos"
 
 
-# ============================================================================
-# UTILIDADES
-# ============================================================================
-def log(msg):
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
-
-
-def esc(t):
-    if t is None:
-        return ""
-    return str(t).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-
-
-def code(t):
-    return f"<code>{t}</code>"
-
-
-def ajustar_fecha_mostrar(utc_iso):
+def _get_match(mid):
     try:
-        s = utc_iso.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(s)
-        return (dt - timedelta(hours=4)).strftime("%d/%m %H:%M")
+        d = _get_fd(f"matches/{mid}", ttl=60)
+        if isinstance(d, dict) and 'homeTeam' in d:
+            return d
+        if isinstance(d, dict) and d.get('matches'):
+            return d['matches'][0]
+        return None
     except Exception:
-        return "?"
+        return None
 
 
-def ajustar_fecha_iso(utc_iso):
+def obtener_matches_equipo(tid, cid, limite=20):
+    key = f"teams/{tid}/matches?cid={cid}&limit={limite}"
+    c = cache_get(key, TTL_TEAM_MATCHES)
+    if c is not None:
+        return c.get('matches', []) if isinstance(c, dict) else c
+    global _last_call
+    d = time.time() - _last_call
+    if d < 6:
+        time.sleep(6 - d)
+    token = (FD_KEY or "").strip()
     try:
-        s = utc_iso.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(s)
-        return (dt - timedelta(hours=4)).strftime("%H:%M")
+        r = requests.get(f"{BASE}/teams/{tid}/matches",
+                         headers={"X-Auth-Token": token},
+                         params={"competitions": cid, "status": "FINISHED", "limit": limite},
+                         timeout=20)
+    except requests.RequestException as e:
+        raise Exception(f"Red: {e}")
+    _last_call = time.time()
+    if r.status_code != 200:
+        raise Exception(f"API {r.status_code}")
+    data = r.json()
+    cache_set(key, data)
+    return data.get('matches', [])
+
+
+def obtener_standings(cid):
+    key = f"standings/{cid}"
+    c = cache_get(key, 3600)
+    if c is not None:
+        return c
+    return _get_fd(f"competitions/{cid}/standings", ttl=3600)
+
+
+def stats_desde_matches(matches, tid, cond):
+    """Calcula stats ponderadas por recencia."""
+    ms = [m for m in matches if m.get('status') == 'FINISHED'
+          and tid in (m['homeTeam']['id'], m['awayTeam']['id'])]
+    ms.sort(key=lambda x: x.get('utcDate', ''), reverse=True)
+    if cond == 'home':
+        ms = [m for m in ms if m['homeTeam']['id'] == tid]
+    elif cond == 'away':
+        ms = [m for m in ms if m['awayTeam']['id'] == tid]
+    if not ms:
+        return None
+
+    tw = w_gf = w_gc = w_pts = 0
+    for i, m in enumerate(ms):
+        w = math.exp(-i / 5.0)
+        tw += w
+        ft = m.get('score', {}).get('fullTime', {}) or {}
+        fh = ft.get('home', 0) or 0
+        fa = ft.get('away', 0) or 0
+        es_local = m['homeTeam']['id'] == tid
+        if es_local:
+            w_gf += w * fh
+            w_gc += w * fa
+            pts = 3 if fh > fa else (1 if fh == fa else 0)
+        else:
+            w_gf += w * fa
+            w_gc += w * fh
+            pts = 3 if fa > fh else (1 if fa == fh else 0)
+        w_pts += w * pts
+
+    last5 = ms[:5]
+    form_pts = 0
+    for m in last5:
+        ft = m.get('score', {}).get('fullTime', {}) or {}
+        fh, fa = ft.get('home', 0) or 0, ft.get('away', 0) or 0
+        es_local = m['homeTeam']['id'] == tid
+        if es_local:
+            form_pts += 3 if fh > fa else (1 if fh == fa else 0)
+        else:
+            form_pts += 3 if fa > fh else (1 if fa == fh else 0)
+
+    return {
+        'partidos': len(ms),
+        'goles_favor': w_gf / tw if tw else 0,
+        'goles_contra': w_gc / tw if tw else 0,
+        'puntos_ponderados': w_pts / tw if tw else 0,
+        'factor_forma': form_pts / 15.0 if last5 else 0.5,
+    }
+
+
+def stats_desde_standings(standings, tid):
+    for t in standings.get('standings', []):
+        if t.get('type') != 'TOTAL':
+            continue
+        total_teams = len(t.get('table', []))
+        for r in t.get('table', []):
+            if r['team']['id'] == tid:
+                pg = r.get('playedGames', 1) or 1
+                pos = r.get('position', 10)
+                fp = 1.0 - (pos - 1) / max(total_teams - 1, 1)
+                form_s = r.get('form', '') or ''
+                form_pts = form_s.count('W') * 3 + form_s.count('D')
+                form_max = len(form_s.replace(',', '')) * 3
+                ff = form_pts / form_max if form_max > 0 else 0.5
+                home = r.get('home', {}) or {}
+                away = r.get('away', {}) or {}
+                return {
+                    'partidos': pg, 'posicion': pos, 'puntos': r.get('points', 0),
+                    'factor_posicion': fp, 'factor_forma': ff,
+                    'goles_favor': (r.get('goalsFor', 0) or 0) / pg,
+                    'goles_contra': (r.get('goalsAgainst', 0) or 0) / pg,
+                    'gf_local': (home.get('goalsFor', 0) or 0) / max(home.get('playedGames', 1), 1),
+                    'gc_local': (home.get('goalsAgainst', 0) or 0) / max(home.get('playedGames', 1), 1),
+                    'gf_visit': (away.get('goalsFor', 0) or 0) / max(away.get('playedGames', 1), 1),
+                    'gc_visit': (away.get('goalsAgainst', 0) or 0) / max(away.get('playedGames', 1), 1),
+                }
+    return None
+
+
+def obtener_stats_equipo(tid, cid, cond):
+    try:
+        ms = obtener_matches_equipo(tid, cid, limite=20)
     except Exception:
-        return "?"
-
-
-MERCADO_LABEL = {
-    "1X2": "⚽ Resultado final",
-    "GOLES_15": "⚽ Over/Under 1.5",
-    "GOLES_25": "⚽ Over/Under 2.5",
-    "GOLES_35": "⚽ Over/Under 3.5",
-    "BTTS": "🥅 Ambos marcan",
-    "DOBLE": "🔀 Doble oportunidad",
-    "DNB": "💰 Draw No Bet",
-}
-
-
-# ============================================================================
-# IA
-# ============================================================================
-def init_llm():
-    global _llm_model
-    if not GEMINI_KEY or not GENAI_DISPONIBLE:
-        log("⚠️ IA no configurada")
-        return
-    try:
-        genai.configure(api_key=GEMINI_KEY)
-    except Exception as e:
-        log(f"⚠️ IA config: {e}")
-        return
-    for nombre in ['gemini-2.0-flash', 'gemini-2.5-flash',
-                   'gemini-flash-latest', 'gemini-1.5-flash-latest']:
+        ms = []
+    st = stats_desde_matches(ms, tid, cond)
+    if (not st or st['partidos'] < 3) and ms:
+        s_all = stats_desde_matches(ms, tid, 'all')
+        if s_all:
+            st = s_all
+    if not st or st['partidos'] < 3:
         try:
-            model = genai.GenerativeModel(nombre)
-            test = model.generate_content("Di solo: ok")
-            if test and test.text:
-                _llm_model = model
-                log(f"🧠 IA lista con {nombre}")
-                return
-        except Exception as e:
-            log(f"⚠️ Modelo {nombre}: {str(e)[:80]}")
-    log("⚠️ Ningún modelo Gemini disponible")
-    _llm_model = None
+            stand = obtener_standings(cid)
+            s2 = stats_desde_standings(stand, tid)
+            if s2:
+                st = s2
+        except Exception:
+            pass
+    return st
+
+
+# ============================================================================
+# MODELO COMPLETO: probabilidades propias + cuotas Pinnacle
+# ============================================================================
+def calcular_modelo_partido(info, cache_get, cache_set):
+    """
+    Calcula las probabilidades MonteCarlo para un partido.
+    Devuelve dict con probabilidades de todos los mercados.
+    """
+    cid = info['liga']
+    h_id = info['home_id']
+    a_id = info['away_id']
+
+    # Cache del modelo
+    cache_key = f"modelo_{cid}_{h_id}_{a_id}"
+    cached = cache_get(cache_key, TTL_MODELO)
+    if cached is not None:
+        return cached
+
+    sl = obtener_stats_equipo(h_id, cid, 'home')
+    sv = obtener_stats_equipo(a_id, cid, 'away')
+    if not sl or not sv:
+        raise Exception("Sin stats suficientes")
+
+    sim = ModeloMonteCarlo(N_SIMULACIONES)
+    prob = sim.ejecutar(sl, sv)
+
+    prob['_stats_local'] = sl
+    prob['_stats_visitante'] = sv
+
+    cache_set(cache_key, prob)
+    return prob
+
+
+def construir_mercados(info, prob, cuotas_pinnacle):
+    """
+    Construye la lista de mercados disponibles.
+    - 1X2 y O/U 2.5: Pinnacle si está, si no modelo.
+    - Resto: modelo siempre.
+    """
+    def cuota(prefijo):
+        """Devuelve cuota de Pinnacle si existe, si no cuota del modelo."""
+        if cuotas_pinnacle and prefijo in cuotas_pinnacle:
+            return cuotas_pinnacle[prefijo]
+        return None
+
+    mercados = {}
+
+    # --- 1X2 ---
+    mercados['1X2'] = {
+        'titulo': '⚽ Resultado final',
+        'opciones': [
+            ('LOCAL', f"🏠 {info['home']}", cuota('1') or prob_a_cuota(prob['1'])),
+            ('EMPATE', "🤝 Empate", cuota('X') or prob_a_cuota(prob['X'])),
+            ('VISITANTE', f"✈️ {info['away']}", cuota('2') or prob_a_cuota(prob['2'])),
+        ]
+    }
+
+    # --- Doble oportunidad ---
+    mercados['DOBLE'] = {
+        'titulo': '🔀 Doble oportunidad',
+        'opciones': [
+            ('1X', '1X', prob_a_cuota(prob['1X'])),
+            ('12', '12', prob_a_cuota(prob['12'])),
+            ('X2', 'X2', prob_a_cuota(prob['X2'])),
+        ]
+    }
+
+    # --- BTTS ---
+    mercados['BTTS'] = {
+        'titulo': '🥅 Ambos marcan',
+        'opciones': [
+            ('SI', '✅ Sí', prob_a_cuota(prob['btts_si'])),
+            ('NO', '❌ No', prob_a_cuota(prob['btts_no'])),
+        ]
+    }
+
+    # --- O/U total goles ---
+    for umbral in ['05', '15', '25', '35', '45', '55']:
+        over_p = prob[f'over_{umbral}']
+        under_p = prob[f'under_{umbral}']
+        # Si es 2.5 y Pinnacle tiene, usar sus cuotas
+        if umbral == '25':
+            o_cuota = cuota('over_25') or prob_a_cuota(over_p)
+            u_cuota = cuota('under_25') or prob_a_cuota(under_p)
+        else:
+            o_cuota = prob_a_cuota(over_p)
+            u_cuota = prob_a_cuota(under_p)
+        mercados[f'GOLES_{umbral}'] = {
+            'titulo': f'⚽ Goles {umbral[0]}.{umbral[1]}',
+            'opciones': [
+                ('OVER', f'⬆️ Over {umbral[0]}.{umbral[1]}', o_cuota),
+                ('UNDER', f'⬇️ Under {umbral[0]}.{umbral[1]}', u_cuota),
+            ]
+        }
+
+    # --- DNB ---
+    mercados['DNB'] = {
+        'titulo': '💰 Draw No Bet',
+        'opciones': [
+            ('LOCAL', f"🏠 {info['home']}", prob_a_cuota(prob['dnb_local'])),
+            ('VISITANTE', f"✈️ {info['away']}", prob_a_cuota(prob['dnb_visit'])),
+        ]
+    }
+
+    # --- Hándicap -1 ---
+    mercados['AH_L_M1'] = {
+        'titulo': '⚖️ Hándicap Local -1',
+        'opciones': [
+            ('SI', 'Local gana por 2+', prob_a_cuota(prob['ah_l_m1'])),
+            ('NO', 'No', prob_a_cuota(100 - prob['ah_l_m1'])),
+        ]
+    }
+    mercados['AH_V_M1'] = {
+        'titulo': '⚖️ Hándicap Visitante -1',
+        'opciones': [
+            ('SI', 'Visitante gana por 2+', prob_a_cuota(prob['ah_v_m1'])),
+            ('NO', 'No', prob_a_cuota(100 - prob['ah_v_m1'])),
+        ]
+    }
+
+    # --- Win to nil ---
+    mercados['WIN_NIL'] = {
+        'titulo': '🚫 Ganador a cero',
+        'opciones': [
+            ('LOCAL', f"🏠 {info['home']} a cero", prob_a_cuota(prob['win_nil_local'])),
+            ('VISITANTE', f"✈️ {info['away']} a cero", prob_a_cuota(prob['win_nil_visit'])),
+        ]
+    }
+
+    return mercados
+
+
+# ============================================================================
+# VERIFICACIÓN DE SELECCIONES
+# ============================================================================
+def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
+    ft_t = ft_h + ft_a
+    if mercado == '1X2':
+        return (ft_h > ft_a) if seleccion == 'LOCAL' else (
+            (ft_h == ft_a) if seleccion == 'EMPATE' else (ft_h < ft_a))
+    if mercado == 'DOBLE':
+        if seleccion == '1X':
+            return ft_h >= ft_a
+        if seleccion == '12':
+            return ft_h != ft_a
+        return ft_h <= ft_a
+    if mercado == 'BTTS':
+        ambos = ft_h > 0 and ft_a > 0
+        return ambos if seleccion == 'SI' else (not ambos)
+    if mercado.startswith('GOLES_'):
+        umbral = float(mercado.split('_')[1]) / 10.0
+        return (ft_t > umbral) if seleccion == 'OVER' else (ft_t < umbral)
+    if mercado == 'DNB':
+        return (ft_h > ft_a) if seleccion == 'LOCAL' else (ft_a > ft_h)
+    if mercado == 'AH_L_M1':
+        return ft_h - ft_a >= 2
+    if mercado == 'AH_V_M1':
+        return ft_a - ft_h >= 2
+    if mercado == 'WIN_NIL':
+        return (ft_h > 0 and ft_a == 0) if seleccion == 'LOCAL' else (ft_a > 0 and ft_h == 0)
+    return None
+
+
+def obtener_estado_partido(match_id):
+    key = f"estado_partido_{match_id}"
+    cached = cache_get(key, TTL_ESTADO_PARTIDO)
+    if cached is not None:
+        return cached
+    try:
+        m = _get_match(match_id)
+        if not m:
+            return None
+        status = m.get('status', 'SCHEDULED')
+        ft = m.get('score', {}).get('fullTime', {}) or {}
+        result = {'status': status, 'fh': ft.get('home'), 'fa': ft.get('away'),
+                  'utcDate': m.get('utcDate', '')}
+        cache_set(key, result)
+        return result
+    except Exception:
+        return None
 
 
 # ============================================================================
@@ -464,7 +888,6 @@ def init_db():
         CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, data TEXT, ts DOUBLE PRECISION);
         CREATE TABLE IF NOT EXISTS usuarios_aceptaron_terminos (
             user_id BIGINT PRIMARY KEY, username TEXT, aceptado_en TEXT);
-
         CREATE TABLE IF NOT EXISTS usuarios_casa (
             user_id BIGINT PRIMARY KEY,
             username TEXT, first_name TEXT,
@@ -475,56 +898,34 @@ def init_db():
             total_ganado NUMERIC(12,2) DEFAULT 0.00,
             bloqueado BOOLEAN DEFAULT FALSE,
             creado_en TEXT);
-
         CREATE TABLE IF NOT EXISTS transacciones (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            tipo TEXT NOT NULL,
-            monto NUMERIC(12,2) NOT NULL,
-            balance_antes NUMERIC(12,2),
-            balance_despues NUMERIC(12,2),
-            referencia TEXT,
-            metadata JSONB,
-            creado_en TEXT);
-
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL,
+            tipo TEXT NOT NULL, monto NUMERIC(12,2) NOT NULL,
+            balance_antes NUMERIC(12,2), balance_despues NUMERIC(12,2),
+            referencia TEXT, metadata JSONB, creado_en TEXT);
         CREATE TABLE IF NOT EXISTS depositos (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL, username TEXT,
-            monto NUMERIC(12,2),
-            screenshot_file_id TEXT,
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
+            monto NUMERIC(12,2), screenshot_file_id TEXT,
             estado TEXT DEFAULT 'pendiente',
             admin_id BIGINT, admin_username TEXT, motivo TEXT,
             creado_en TEXT, resuelto_en TEXT);
-
         CREATE TABLE IF NOT EXISTS retiros (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL, username TEXT,
-            monto NUMERIC(12,2),
-            metodo TEXT, datos TEXT,
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
+            monto NUMERIC(12,2), metodo TEXT, datos TEXT,
             estado TEXT DEFAULT 'pendiente',
             admin_id BIGINT, admin_username TEXT, motivo TEXT,
             creado_en TEXT, resuelto_en TEXT);
-
         CREATE TABLE IF NOT EXISTS apuestas_casa (
-            id SERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL, username TEXT,
+            id SERIAL PRIMARY KEY, user_id BIGINT NOT NULL, username TEXT,
             match_id INTEGER, casa_ancla TEXT,
-            liga TEXT, liga_nombre TEXT,
-            local TEXT, visitante TEXT, fecha TEXT,
-            mercado TEXT, seleccion TEXT,
-            cuota NUMERIC(8,3), stake NUMERIC(12,2),
+            liga TEXT, liga_nombre TEXT, local TEXT, visitante TEXT, fecha TEXT,
+            mercado TEXT, seleccion TEXT, cuota NUMERIC(8,3), stake NUMERIC(12,2),
             ganancia_potencial NUMERIC(12,2),
             estado TEXT DEFAULT 'pendiente',
-            resultado_real TEXT, verificado_en TEXT,
-            creado_en TEXT);
-
+            resultado_real TEXT, verificado_en TEXT, creado_en TEXT);
         CREATE TABLE IF NOT EXISTS competiciones_pais (
-            id SERIAL PRIMARY KEY,
-            pais TEXT,
-            competicion_fd_id TEXT,
-            competicion_nombre TEXT,
-            activa BOOLEAN DEFAULT TRUE,
-            orden INTEGER DEFAULT 0);
+            id SERIAL PRIMARY KEY, pais TEXT, competicion_fd_id TEXT,
+            competicion_nombre TEXT, activa BOOLEAN DEFAULT TRUE, orden INTEGER DEFAULT 0);
         """)
         cur.execute("SELECT COUNT(*) FROM competiciones_pais")
         if cur.fetchone()[0] == 0:
@@ -545,6 +946,31 @@ def init_db():
 
 
 # ============================================================================
+# CACHE
+# ============================================================================
+def cache_get(key, ttl):
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT data,ts FROM cache WHERE key=%s", (key,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    if time.time() - row[1] > ttl:
+        return None
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+def cache_set(key, data):
+    with get_conn() as conn:
+        conn.cursor().execute("""INSERT INTO cache (key,data,ts) VALUES (%s,%s,%s)
+            ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, ts=EXCLUDED.ts""",
+            (key, json.dumps(data, default=str), time.time()))
+
+
+# ============================================================================
 # TÉRMINOS
 # ============================================================================
 _TYC_CACHE, _TYC_LOCK = {}, threading.Lock()
@@ -558,7 +984,7 @@ def ha_aceptado_terminos(user_id):
             return _TYC_CACHE[user_id]
     with get_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT 1 FROM usuarios_aceptaron_terminos WHERE user_id = %s", (user_id,))
+        cur.execute("SELECT 1 FROM usuarios_aceptaron_terminos WHERE user_id=%s", (user_id,))
         ok = cur.fetchone() is not None
     with _TYC_LOCK:
         _TYC_CACHE[user_id] = ok
@@ -579,42 +1005,19 @@ TEXTO_TERMINOS = (
     "👋 Hola, soy <b>Max</b>.\n\n"
     "Esta es una <b>beta cerrada</b> de la casa de apuestas MaxStats.\n\n"
     "📊 <b>1. Cómo funciona</b>\n"
-    "Cuotas reales de Pinnacle (The Odds API) + margen del 5%. "
-    "Apuestas Full Match (90 min).\n\n"
+    "Cuotas reales de Pinnacle (The Odds API) + modelo propio MonteCarlo "
+    "(Dixon-Coles) para mercados de goles. Margen de casa: 6%.\n\n"
     "💵 <b>2. Dinero</b>\n"
-    "Depósitos por transferencia, aprobados manualmente por un admin. "
-    "Retiros igual.\n\n"
+    "Depósitos por transferencia, aprobados manualmente por un admin. Retiros igual.\n\n"
     "⚠️ <b>3. Riesgo real</b>\n"
     "Las apuestas conllevan riesgo. Apuesta solo lo que puedas perder.\n\n"
     "🚫 <b>4. Beta cerrada</b>\n"
-    "Solo usuarios invitados pueden participar. No compartas el bot.\n\n"
+    "Solo usuarios invitados pueden participar.\n\n"
     "⚖️ <b>5. Responsabilidad</b>\n"
     "Debes ser mayor de edad. No nos hacemos responsables de pérdidas.\n\n"
     "━━━━━━━━━━━━━━━━━━━━\n\n"
     "✅ Si aceptas, pulsa el botón."
 )
-
-
-# ============================================================================
-# CACHE
-# ============================================================================
-def cache_get(key, ttl):
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT data,ts FROM cache WHERE key=%s", (key,))
-        row = cur.fetchone()
-    if not row:
-        return None
-    if time.time() - row[1] > ttl:
-        return None
-    return json.loads(row[0])
-
-
-def cache_set(key, data):
-    with get_conn() as conn:
-        conn.cursor().execute("""INSERT INTO cache (key,data,ts) VALUES (%s,%s,%s)
-            ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, ts=EXCLUDED.ts""",
-            (key, json.dumps(data, default=str), time.time()))
 
 
 # ============================================================================
@@ -666,8 +1069,7 @@ def aplicar_transaccion(user_id, tipo, monto, referencia=None, metadata=None):
         else:
             return False, None, f"Tipo desconocido: {tipo}"
 
-        cur.execute("UPDATE usuarios_casa SET balance=%s WHERE user_id=%s",
-                    (despues, user_id))
+        cur.execute("UPDATE usuarios_casa SET balance=%s WHERE user_id=%s", (despues, user_id))
         cur.execute("""INSERT INTO transacciones
             (user_id, tipo, monto, balance_antes, balance_despues, referencia, metadata, creado_en)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
@@ -675,18 +1077,17 @@ def aplicar_transaccion(user_id, tipo, monto, referencia=None, metadata=None):
              json.dumps(metadata or {}, default=str), datetime.now().isoformat()))
 
         if tipo == "deposito":
-            cur.execute("UPDATE usuarios_casa SET total_depositado = total_depositado + %s WHERE user_id=%s",
+            cur.execute("UPDATE usuarios_casa SET total_depositado=total_depositado+%s WHERE user_id=%s",
                         (monto, user_id))
         elif tipo == "retiro":
-            cur.execute("UPDATE usuarios_casa SET total_retirado = total_retirado + %s WHERE user_id=%s",
+            cur.execute("UPDATE usuarios_casa SET total_retirado=total_retirado+%s WHERE user_id=%s",
                         (monto, user_id))
         elif tipo == "stake":
-            cur.execute("UPDATE usuarios_casa SET total_apostado = total_apostado + %s WHERE user_id=%s",
+            cur.execute("UPDATE usuarios_casa SET total_apostado=total_apostado+%s WHERE user_id=%s",
                         (monto, user_id))
         elif tipo == "ganancia":
-            cur.execute("UPDATE usuarios_casa SET total_ganado = total_ganado + %s WHERE user_id=%s",
+            cur.execute("UPDATE usuarios_casa SET total_ganado=total_ganado+%s WHERE user_id=%s",
                         (monto, user_id))
-
         return True, despues, None
 
 
@@ -700,119 +1101,88 @@ def historial_transacciones(user_id, limite=15):
 
 
 # ============================================================================
-# FOOTBALL-DATA
+# IA SOPORTE
 # ============================================================================
-def _get(endpoint, params=None, ttl=3600):
-    key = endpoint + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
-    c = cache_get(key, ttl)
-    if c is not None:
-        return c
-    global _last_call
-    d = time.time() - _last_call
-    if d < 6:
-        time.sleep(6 - d)
+def init_llm():
+    global _llm_model
+    if not GEMINI_KEY or not GENAI_DISPONIBLE:
+        log("⚠️ IA no configurada")
+        return
+    try:
+        genai.configure(api_key=GEMINI_KEY)
+    except Exception as e:
+        log(f"⚠️ IA config: {e}")
+        return
+    for nombre in ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-flash-latest']:
+        try:
+            model = genai.GenerativeModel(nombre)
+            test = model.generate_content("Di solo: ok")
+            if test and test.text:
+                _llm_model = model
+                log(f"🧠 IA lista con {nombre}")
+                return
+        except Exception as e:
+            log(f"⚠️ Modelo {nombre}: {str(e)[:80]}")
+    _llm_model = None
 
-    token = (FD_KEY or "").strip().replace("\t", "").replace("\n", "").replace("\r", "")
-    if not token:
-        raise Exception("FOOTBALL_DATA_KEY vacío o inválido")
-    headers = {"X-Auth-Token": token}
+
+SYSTEM_PROMPT = """Eres Max, el asistente de MaxStats, una casa de apuestas en Telegram.
+
+FUNCIONALIDADES:
+- Apostar: menú → país → liga → partido → mercado → selección → stake.
+- Mi Dinero → Depositar (transferencia + captura al grupo admin) / Retirar.
+- Mis Apuestas: historial y estado en vivo.
+- Cuotas: Pinnacle + modelo propio MonteCarlo (Dixon-Coles) para goles.
+- Margen de casa: {MARGEN:.0f}%.
+
+REGLAS:
+- Depósito mínimo: {DEP_MIN:.0f} CUP. Retiro mínimo: {RET_MIN:.0f} CUP.
+- Depósitos se aprueban manualmente por un admin (5–30 min).
+- Apuestas se liquidan automáticamente al finalizar el partido (90 min).
+- Mercados: 1X2, doble oportunidad, O/U 0.5–5.5, BTTS, DNB, hándicap.
+- No prometas ganancias. No inventes cuotas.
+- Si el usuario pide algo que no puedes hacer, dile que contacte a soporte humano.
+- Sé breve (máx 80 palabras), amable, en español.
+
+CONTEXTO DEL USUARIO:
+- user_id: {USER_ID}
+- saldo: {SALDO} CUP
+- apuestas pendientes: {PENDIENTES}
+"""
+
+
+async def responder_consulta(update, context):
+    user = update.effective_user
+    texto = (update.message.text or "").strip()
+    if not texto or texto.startswith("/"):
+        return
+    if fl(user.id).get("paso"):
+        return
+
+    balance, _ = get_balance(user.id)
+    with get_conn() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM apuestas_casa WHERE user_id=%s AND estado='pendiente'", (user.id,))
+        pendientes = cur.fetchone()[0]
+
+    if not _llm_model:
+        await update.message.reply_text("💬 IA no disponible. Prueba /start o /menu.")
+        return
+
+    prompt = SYSTEM_PROMPT.format(
+        MARGEN=CASA_MARGEN * 100,
+        DEP_MIN=DEPOSITO_MIN, RET_MIN=RETIRO_MIN,
+        USER_ID=user.id, SALDO=float(balance), PENDIENTES=pendientes,
+    ) + f"\n\nUSUARIO PREGUNTA: {texto}"
 
     try:
-        r = requests.get(f"{BASE}/{endpoint}", headers=headers, params=params, timeout=20)
-    except requests.RequestException as e:
-        raise Exception(f"Red: {e}")
-    _last_call = time.time()
-    if r.status_code == 429:
-        raise Exception("Rate limit")
-    if r.status_code != 200:
-        raise Exception(f"API {r.status_code}")
-    data = r.json()
-    cache_set(key, data)
-    return data
-
-
-def get_partidos_por_jornada(cid, limite=10):
-    hoy = date.today().isoformat()
-    try:
-        h = _get(f"competitions/{cid}/matches",
-                 {"dateFrom": hoy, "dateTo": hoy}, ttl=TTL_FIXTURES)
-        ph = h.get('matches', [])
-        if ph:
-            ph.sort(key=lambda x: x['utcDate'])
-            return ph[:limite], "hoy"
-    except Exception:
-        pass
-    hasta = (date.today() + timedelta(days=90)).isoformat()
-    f = _get(f"competitions/{cid}/matches",
-             {"dateFrom": hoy, "dateTo": hasta}, ttl=TTL_FIXTURES)
-    todos = f.get('matches', [])
-    futuros = [m for m in todos if m.get('status') in ('SCHEDULED', 'TIMED')]
-    if not futuros:
-        return [], "sin partidos"
-    mds = [m.get('matchday') for m in futuros if m.get('matchday') is not None]
-    if mds:
-        p = min(mds)
-        j = [m for m in futuros if m.get('matchday') == p]
-        j.sort(key=lambda x: x['utcDate'])
-        return j[:limite], f"jornada {p}"
-    futuros.sort(key=lambda x: x['utcDate'])
-    return futuros[:limite], "próximos"
-
-
-def _get_match(mid):
-    try:
-        d = _get(f"matches/{mid}", ttl=60)
-        if isinstance(d, dict) and 'homeTeam' in d:
-            return d
-        if isinstance(d, dict) and d.get('matches'):
-            return d['matches'][0]
-        return None
-    except Exception:
-        return None
-
-
-def obtener_estado_partido(match_id):
-    key = f"estado_partido_{match_id}"
-    cached = cache_get(key, TTL_ESTADO_PARTIDO)
-    if cached is not None:
-        return cached
-    try:
-        m = _get_match(match_id)
-        if not m:
-            return None
-        status = m.get('status', 'SCHEDULED')
-        ft = m.get('score', {}).get('fullTime', {}) or {}
-        result = {'status': status, 'fh': ft.get('home'), 'fa': ft.get('away'),
-                  'utcDate': m.get('utcDate', '')}
-        cache_set(key, result)
-        return result
-    except Exception:
-        return None
-
-
-def verificar_seleccion(mercado, seleccion, ft_h, ft_a):
-    ft_t = ft_h + ft_a
-    if mercado == '1X2':
-        return (ft_h > ft_a) if seleccion == 'LOCAL' else (
-            (ft_h == ft_a) if seleccion == 'EMPATE' else (ft_h < ft_a))
-    if mercado == 'DOBLE':
-        if seleccion == '1X':
-            return ft_h >= ft_a
-        if seleccion == '12':
-            return ft_h != ft_a
-        return ft_h <= ft_a
-    if mercado == 'BTTS':
-        ambos = ft_h > 0 and ft_a > 0
-        return ambos if seleccion == 'SI' else (not ambos)
-    if mercado == 'GOLES_15':
-        return (ft_t > 1.5) if seleccion == 'OVER' else (ft_t < 1.5)
-    if mercado == 'GOLES_25':
-        return (ft_t > 2.5) if seleccion == 'OVER' else (ft_t < 2.5)
-    if mercado == 'GOLES_35':
-        return (ft_t > 3.5) if seleccion == 'OVER' else (ft_t < 3.5)
-    if mercado == 'DNB':
-        return (ft_h > ft_a) if seleccion == 'LOCAL' else (ft_a > ft_h)
-    return None
+        resp = _llm_model.generate_content(prompt)
+        out = (resp.text or "").strip()[:4000]
+        await update.message.reply_text(out,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]))
+    except Exception as e:
+        log(f"⚠️ AI support: {e}")
+        await update.message.reply_text("💬 Ups, no pude procesar eso.")
 
 
 # ============================================================================
@@ -845,8 +1215,7 @@ async def auth_middleware(update, context):
     if BETA_CERRADA and user.id not in BETA_WHITELIST and user.id != ADMIN_ID:
         if update.message:
             await update.message.reply_text(
-                "🚫 Este bot está en <b>beta cerrada</b>.\n\n"
-                "Pide acceso al administrador.",
+                "🚫 Este bot está en <b>beta cerrada</b>.\n\nPide acceso al administrador.",
                 parse_mode="HTML")
         raise ApplicationHandlerStop
 
@@ -854,9 +1223,7 @@ async def auth_middleware(update, context):
         if not ha_aceptado_terminos(user.id):
             if update.message and update.message.text and update.message.text.startswith("/aceptar"):
                 registrar_aceptacion_terminos(user.id, user.username)
-                await update.message.reply_text(
-                    "✅ <b>Perfecto.</b> Escribe /start.",
-                    parse_mode="HTML")
+                await update.message.reply_text("✅ <b>Perfecto.</b> Escribe /start.", parse_mode="HTML")
                 raise ApplicationHandlerStop
             if update.callback_query and update.callback_query.data:
                 if update.callback_query.data.startswith("tyc:"):
@@ -972,9 +1339,12 @@ async def bet_paises_cb(update, context):
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="menu:main")]]))
         return
+
     kb = []
-    for pais, _ in paises:
-        kb.append([InlineKeyboardButton(pais, callback_data=f"bet:pais:{pais}")])
+    for i in range(0, len(paises), 2):
+        row = [InlineKeyboardButton(p[0], callback_data=f"bet:pais:{p[0]}")
+               for p in paises[i:i+2]]
+        kb.append(row)
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="menu:main")])
     await q.edit_message_text("⚽ <b>Apostar</b>\n\n🌍 Elige un país:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -990,9 +1360,12 @@ async def bet_pais_cb(update, context):
             FROM competiciones_pais WHERE pais=%s AND activa=TRUE ORDER BY orden""",
             (pais,))
         ligas = cur.fetchall()
+
     kb = []
-    for cid, nombre in ligas:
-        kb.append([InlineKeyboardButton(f"🏆 {nombre}", callback_data=f"bet:liga:{cid}")])
+    for i in range(0, len(ligas), 2):
+        row = [InlineKeyboardButton(f"🏆 {l[1]}", callback_data=f"bet:liga:{l[0]}")
+               for l in ligas[i:i+2]]
+        kb.append(row)
     kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
     await q.edit_message_text(f"⚽ <b>{esc(pais)}</b>\n\nElige una liga:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1033,6 +1406,8 @@ async def bet_liga_cb(update, context):
         str(m['id']): {
             "home": m['homeTeam'].get('name') or m['homeTeam'].get('shortName', '?'),
             "away": m['awayTeam'].get('name') or m['awayTeam'].get('shortName', '?'),
+            "home_id": m['homeTeam']['id'],
+            "away_id": m['awayTeam']['id'],
             "utc": m['utcDate'],
             "liga": nombre_liga,
             "fd_cid": cid,
@@ -1053,6 +1428,7 @@ async def bet_liga_cb(update, context):
 
 
 async def bet_match_cb(update, context):
+    """Calcula el modelo MonteCarlo + cuotas de Pinnacle y muestra mercados."""
     q = update.callback_query
     await q.answer()
     mid = q.data.split(":", 2)[2]
@@ -1063,94 +1439,78 @@ async def bet_match_cb(update, context):
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
 
-    await q.edit_message_text("⏳ Buscando cuotas en Pinnacle...", parse_mode="HTML")
+    await q.edit_message_text("⏳ Calculando modelo y buscando cuotas...", parse_mode="HTML")
 
-    cuotas_data = await asyncio.to_thread(
-        obtener_cuotas, info_m["fd_cid"], info_m["home"], info_m["away"],
-        cache_get, cache_set)
+    info = {
+        "match_id": int(mid),
+        "home_id": info_m["home_id"],
+        "away_id": info_m["away_id"],
+        "home": info_m["home"],
+        "away": info_m["away"],
+        "liga": info_m["fd_cid"],
+        "liga_nombre": info_m["liga"],
+        "fecha": ajustar_fecha_mostrar(info_m["utc"]),
+    }
 
-    if not cuotas_data:
-        # Mostrar partidos que SÍ tienen cuotas en esa liga
-        disponibles = await asyncio.to_thread(listar_partidos_con_cuotas, info_m["fd_cid"])
-        extra = ""
-        if disponibles:
-            extra = "\n\n💡 <b>Partidos con cuotas ahora:</b>\n"
-            for h, a in disponibles[:6]:
-                extra += f"• {esc(h)} vs {esc(a)}\n"
-        else:
-            extra = "\n\n⚠️ No hay ningún partido de esta liga con cuotas ahora mismo."
-
+    try:
+        prob = await asyncio.to_thread(calcular_modelo_partido, info, cache_get, cache_set)
+    except Exception as e:
         await q.edit_message_text(
-            f"⚠️ No hay cuotas de Pinnacle para:\n\n"
-            f"<b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n\n"
-            f"Puede que el partido esté muy lejos o Pinnacle no haya abierto mercado aún."
-            f"{extra}",
+            f"❌ No pude calcular el modelo: {esc(str(e))}\n\n"
+            f"Puede que falten estadísticas de algún equipo.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"bet:liga:{info_m['fd_cid']}")]]))
         return
 
-    cuotas = cuotas_data["cuotas"]
-    casa_ancla = cuotas_data["casa_ancla"]
+    # Intentar cuotas de Pinnacle (1X2 + O/U 2.5)
+    cuotas_pinnacle = await asyncio.to_thread(
+        obtener_cuotas_pinnacle, info_m["fd_cid"], info_m["home"], info_m["away"],
+        cache_get, cache_set)
 
-    mercados = {}
-    if all(k in cuotas for k in ("1", "X", "2")):
-        mercados["1X2"] = {"runners": [
-            {"id": "LOCAL", "name": info_m["home"], "cuota": cuotas["1"]},
-            {"id": "EMPATE", "name": "Empate", "cuota": cuotas["X"]},
-            {"id": "VISITANTE", "name": info_m["away"], "cuota": cuotas["2"]},
-        ]}
-    if "over_15" in cuotas and "under_15" in cuotas:
-        mercados["GOLES_15"] = {"runners": [
-            {"id": "OVER", "name": "Over 1.5", "cuota": cuotas["over_15"]},
-            {"id": "UNDER", "name": "Under 1.5", "cuota": cuotas["under_15"]},
-        ]}
-    if "over_25" in cuotas and "under_25" in cuotas:
-        mercados["GOLES_25"] = {"runners": [
-            {"id": "OVER", "name": "Over 2.5", "cuota": cuotas["over_25"]},
-            {"id": "UNDER", "name": "Under 2.5", "cuota": cuotas["under_25"]},
-        ]}
-    if "over_35" in cuotas and "under_35" in cuotas:
-        mercados["GOLES_35"] = {"runners": [
-            {"id": "OVER", "name": "Over 3.5", "cuota": cuotas["over_35"]},
-            {"id": "UNDER", "name": "Under 3.5", "cuota": cuotas["under_35"]},
-        ]}
-    if "btts_si" in cuotas and "btts_no" in cuotas:
-        mercados["BTTS"] = {"runners": [
-            {"id": "SI", "name": "Sí", "cuota": cuotas["btts_si"]},
-            {"id": "NO", "name": "No", "cuota": cuotas["btts_no"]},
-        ]}
+    # Construir mercados
+    mercados = construir_mercados(info, prob, cuotas_pinnacle)
 
-    if not mercados:
-        await q.edit_message_text("⚠️ Sin mercados compatibles.", parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
-        return
-
-    st(q.from_user.id)["match_actual"] = {
-        "match_id": int(mid),
-        "home": info_m["home"],
-        "away": info_m["away"],
-        "liga": info_m["liga"],
-        "fecha": ajustar_fecha_mostrar(info_m["utc"]),
-        "casa_ancla": casa_ancla,
-    }
+    st(q.from_user.id)["match_actual"] = info
+    st(q.from_user.id)["prob"] = prob
     st(q.from_user.id)["mercados"] = mercados
+    st(q.from_user.id)["cuotas_pinnacle"] = cuotas_pinnacle
 
+    # Indicar fuente
+    fuente = "Pinnacle + Modelo" if cuotas_pinnacle else "Modelo propio"
+    goles_esp = prob['goles_total_medio']
+
+    # Cabecera con datos del partido
+    texto = (
+        f"🎯 <b>{esc(info['home'])} vs {esc(info['away'])}</b>\n"
+        f"📅 {info['fecha']} · {esc(info['liga_nombre'])}\n"
+        f"📊 Goles esperados: <b>{goles_esp:.2f}</b>\n"
+        f"🏦 Fuente: <i>{fuente}</i> (+{CASA_MARGEN*100:.0f}% margen)\n\n"
+        f"<b>Elige un mercado:</b>"
+    )
+
+    # UI en rejilla 2 columnas
+    orden_mercados = [
+        '1X2', 'DOBLE', 'BTTS',
+        'GOLES_05', 'GOLES_15', 'GOLES_25',
+        'GOLES_35', 'GOLES_45', 'GOLES_55',
+        'DNB', 'AH_L_M1', 'AH_V_M1', 'WIN_NIL',
+    ]
     kb = []
-    for tipo in mercados:
-        kb.append([InlineKeyboardButton(MERCADO_LABEL.get(tipo, tipo),
-                                          callback_data=f"bet:mkt:{tipo}")])
-    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
+    fila = []
+    for tipo in orden_mercados:
+        if tipo not in mercados:
+            continue
+        label = mercados[tipo]['titulo']
+        fila.append(InlineKeyboardButton(label, callback_data=f"bet:mkt:{tipo}"))
+        if len(fila) == 2:
+            kb.append(fila)
+            fila = []
+    if fila:
+        kb.append(fila)
 
-    await q.edit_message_text(
-        f"🎯 <b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n"
-        f"📅 {ajustar_fecha_mostrar(info_m['utc'])}\n"
-        f"🏦 Casa: <i>{esc(casa_ancla)}</i> (+{CASA_MARGEN*100:.0f}% margen)\n\n"
-        f"Elige un mercado:",
-        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data=f"bet:liga:{info['liga']}")])
 
-
-def _trunc_label(s, n=22):
-    return s if len(s) <= n else s[:n-1] + "…"
+    await q.edit_message_text(texto, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 
 async def bet_mkt_cb(update, context):
@@ -1163,19 +1523,30 @@ async def bet_mkt_cb(update, context):
         await q.edit_message_text("❌ Sesión expirada.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠", callback_data="menu:main")]]))
         return
+
     m = mercados.get(tipo)
     if not m:
         await q.edit_message_text("❌ Mercado no disponible.", parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
+
     st(q.from_user.id)["mercado_actual"] = tipo
+
+    # Rejilla 2 columnas
+    opciones = m['opciones']
     kb = []
-    for r in m["runners"]:
-        label = f"{_trunc_label(r['name'], 20)} @ {r['cuota']:.2f}"
-        kb.append([InlineKeyboardButton(label, callback_data=f"bet:sel:{r['id']}")])
-    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data="bet:paises")])
+    for i in range(0, len(opciones), 2):
+        row = []
+        for sel_id, sel_name, cuota in opciones[i:i+2]:
+            label = f"{sel_name} @ {cuota:.2f}"
+            if len(label) > 30:
+                label = label[:28] + "…"
+            row.append(InlineKeyboardButton(label, callback_data=f"bet:sel:{sel_id}"))
+        kb.append(row)
+    kb.append([InlineKeyboardButton("⬅️ Volver", callback_data=f"bet:match:{match_info['match_id']}")])
+
     await q.edit_message_text(
-        f"📊 <b>{esc(MERCADO_LABEL.get(tipo, tipo))}</b>\n\n"
+        f"📊 <b>{esc(m['titulo'])}</b>\n\n"
         f"{esc(match_info['home'])} vs {esc(match_info['away'])}\n\n"
         f"Elige una selección:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -1193,22 +1564,27 @@ async def bet_sel_cb(update, context):
     m = mercados.get(tipo)
     if not m:
         return
-    runner = next((r for r in m["runners"] if r["id"] == runner_id), None)
-    if not runner:
+
+    opcion = next((o for o in m['opciones'] if o[0] == runner_id), None)
+    if not opcion:
         return
-    cuota = runner["cuota"]
+
+    sel_id, sel_name, cuota = opcion
     st(q.from_user.id)["seleccion_pendiente"] = {
-        "mercado": tipo, "seleccion": runner["name"],
-        "runner_id": runner_id, "cuota": cuota,
+        "mercado": tipo,
+        "seleccion": sel_id,
+        "seleccion_label": sel_name,
+        "cuota": cuota,
     }
     balance, _ = get_balance(q.from_user.id)
     fl(q.from_user.id)["paso"] = "stake"
+
     await q.edit_message_text(
         f"🎯 <b>Confirma tu apuesta</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🏆 {esc(match_info['home'])} vs {esc(match_info['away'])}\n"
-        f"📊 {esc(MERCADO_LABEL.get(tipo, tipo))}\n"
-        f"👉 {esc(runner['name'])}\n"
+        f"📊 {esc(m['titulo'])}\n"
+        f"👉 {esc(sel_name)}\n"
         f"💰 Cuota: <b>{cuota:.2f}</b>\n\n"
         f"💼 Saldo: <b>{float(balance):.2f} CUP</b>\n\n"
         f"¿Cuánto quieres apostar?\n"
@@ -1306,13 +1682,13 @@ async def bets_list_cb(update, context):
                 [InlineKeyboardButton("⚽ Apostar", callback_data="bet:paises")],
                 [InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]))
         return
+
     txt = "📊 <b>Mis Apuestas</b>\n━━━━━━━━━━━━━━━━━━━━\n"
     emoji = {"pendiente": "⏳", "ganada": "✅", "perdida": "❌", "anulada": "↩️"}
     for (bid, loc, vis, mkt, sel, cuota, stake, gan_pot, estado, fecha, rr) in rows:
         e = emoji.get(estado, "•")
-        lbl_m = MERCADO_LABEL.get(mkt, mkt)
         txt += (f"\n{e} <b>#{bid}</b> · {esc(loc)} vs {esc(vis)}\n"
-                f"   {esc(lbl_m)} → {esc(sel)} @ {float(cuota):.2f}\n"
+                f"   {esc(mkt)} → {esc(sel)} @ {float(cuota):.2f}\n"
                 f"   Stake: {float(stake):.2f} · "
                 f"{'Ganancia: ' + format(float(gan_pot), '.2f') if estado == 'pendiente' else ('Resultado: ' + (rr or '?'))}\n"
                 f"   Estado: <b>{estado.upper()}</b>\n")
@@ -1323,7 +1699,7 @@ async def bets_list_cb(update, context):
 
 
 # ============================================================================
-# AYUDA / SOPORTE IA
+# AYUDA
 # ============================================================================
 async def help_ai_cb(update, context):
     q = update.callback_query
@@ -1334,68 +1710,9 @@ async def help_ai_cb(update, context):
         "• Cómo apostar\n• Cómo depositar/retirar\n• Estados de apuestas\n"
         "• Mercados disponibles\n• Problemas con el saldo\n\n"
         "✍️ Escríbeme tu pregunta en el chat. La IA de soporte te responderá.\n\n"
-        "⚠️ Para cosas graves (saldo perdido, apuesta mal liquidada), contacta a un admin.",
+        "⚠️ Para cosas graves, contacta a un admin.",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]))
-
-
-SYSTEM_PROMPT = """Eres Max, el asistente de MaxStats, una casa de apuestas en Telegram.
-
-FUNCIONALIDADES:
-- Apostar: menú → país → liga → partido → mercado → selección → stake.
-- Mi Dinero → Depositar (transferencia + captura al grupo admin) / Retirar.
-- Mis Apuestas: historial y estado en vivo.
-- Cuotas: Pinnacle (The Odds API) con margen del {MARGEN:.0f}%.
-
-REGLAS:
-- Depósito mínimo: {DEP_MIN:.0f} CUP. Retiro mínimo: {RET_MIN:.0f} CUP.
-- Depósitos se aprueban manualmente por un admin (5–30 min).
-- Apuestas se liquidan automáticamente al finalizar el partido (90 min).
-- Mercados: 1X2, Over/Under 1.5/2.5/3.5, BTTS.
-- No prometas ganancias. No inventes cuotas.
-- Si el usuario pide algo que no puedes hacer, dile que contacte a soporte humano.
-- Sé breve (máx 80 palabras), amable, en español.
-
-CONTEXTO DEL USUARIO:
-- user_id: {USER_ID}
-- saldo: {SALDO} CUP
-- apuestas pendientes: {PENDIENTES}
-"""
-
-
-async def responder_consulta(update, context):
-    user = update.effective_user
-    texto = (update.message.text or "").strip()
-    if not texto or texto.startswith("/"):
-        return
-    if fl(user.id).get("paso"):
-        return
-
-    balance, _ = get_balance(user.id)
-    with get_conn() as conn:
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM apuestas_casa WHERE user_id=%s AND estado='pendiente'", (user.id,))
-        pendientes = cur.fetchone()[0]
-
-    if not _llm_model:
-        await update.message.reply_text(
-            "💬 Estoy sin conexión a la IA ahora mismo. Prueba /start o /menu.")
-        return
-
-    prompt = SYSTEM_PROMPT.format(
-        MARGEN=CASA_MARGEN * 100,
-        DEP_MIN=DEPOSITO_MIN, RET_MIN=RETIRO_MIN,
-        USER_ID=user.id, SALDO=float(balance), PENDIENTES=pendientes,
-    ) + f"\n\nUSUARIO PREGUNTA: {texto}"
-
-    try:
-        resp = _llm_model.generate_content(prompt)
-        out = (resp.text or "").strip()[:4000]
-        await update.message.reply_text(out,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú", callback_data="menu:main")]]))
-    except Exception as e:
-        log(f"⚠️ AI support: {e}")
-        await update.message.reply_text("💬 Ups, no pude procesar eso. Intenta de nuevo.")
 
 
 # ============================================================================
@@ -1504,7 +1821,8 @@ async def flow_text_handler(update, context):
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'pendiente',%s)
                 RETURNING id""",
                 (user.id, user.username, match_info["match_id"],
-                 match_info.get("casa_ancla"), match_info["liga"], match_info["liga"],
+                 "modelo+pin" if st(user.id).get("cuotas_pinnacle") else "modelo",
+                 match_info["liga"], match_info["liga_nombre"],
                  match_info["home"], match_info["away"],
                  match_info["fecha"], sel_p["mercado"], sel_p["seleccion"],
                  Decimal(str(sel_p["cuota"])), Decimal(str(monto)), Decimal(str(ganancia_pot)),
@@ -1524,9 +1842,10 @@ async def flow_text_handler(update, context):
             f"✅ <b>Apuesta #{bet_id} registrada</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🏆 {esc(match_info['home'])} vs {esc(match_info['away'])}\n"
-            f"📊 {esc(MERCADO_LABEL.get(sel_p['mercado'], sel_p['mercado']))}\n"
-            f"👉 {esc(sel_p['seleccion'])} @ {sel_p['cuota']:.2f}\n\n"
-            f"💰 Stake: <b>{monto:.2f} CUP</b>\n"
+            f"📊 {esc(sel_p['mercado'])}\n"
+            f"👉 {esc(sel_p['seleccion_label'])}\n"
+            f"💰 Cuota: {sel_p['cuota']:.2f}\n\n"
+            f"💵 Stake: <b>{monto:.2f} CUP</b>\n"
             f"🏆 Ganancia potencial: <b>{ganancia_pot:.2f} CUP</b>\n"
             f"💼 Nuevo saldo: <b>{float(nuevo_balance):.2f} CUP</b>\n\n"
             f"Te aviso cuando termine. ⚽",
@@ -1854,7 +2173,7 @@ async def job_liquidar_apuestas(context):
                     text=f"🎉 <b>¡GANASTE!</b>\n━━━━━━━━━━━━━━━━━━━━\n"
                          f"🏆 {esc(loc)} vs {esc(vis)}\n"
                          f"📊 Resultado: <b>{fh}-{fa}</b>\n\n"
-                         f"🎯 {esc(MERCADO_LABEL.get(mkt, mkt))} → {esc(sel)}\n"
+                         f"🎯 {esc(mkt)} → {esc(sel)}\n"
                          f"💰 Ganancia: <b>+{float(ganancia):.2f} CUP</b>\n\n"
                          f"💼 Saldo actualizado.",
                     parse_mode="HTML")
@@ -1914,12 +2233,11 @@ async def cmd_whoami(update, context):
 
 
 # ============================================================================
-# /DIAGODDS — Diagnóstico de The Odds API
+# /DIAGODDS
 # ============================================================================
 async def cmd_diagodds(update, context):
     if update.effective_user.id != ADMIN_ID:
         return
-
     await update.message.reply_text("🔍 Probando The Odds API...")
 
     BASE_URL = "https://api.the-odds-api.com/v4"
@@ -1927,14 +2245,12 @@ async def cmd_diagodds(update, context):
     key = ODDS_API_KEY
 
     tests = [
-        ("A: solo apiKey",          {"apiKey": key}),
-        ("B: +regions=eu",          {"apiKey": key, "regions": "eu"}),
-        ("C: +markets=h2h",         {"apiKey": key, "regions": "eu", "markets": "h2h"}),
+        ("A: solo apiKey", {"apiKey": key}),
+        ("B: +regions=eu", {"apiKey": key, "regions": "eu"}),
+        ("C: +markets=h2h", {"apiKey": key, "regions": "eu", "markets": "h2h"}),
         ("D: +bookmakers=pinnacle", {"apiKey": key, "regions": "eu", "markets": "h2h", "bookmakers": "pinnacle"}),
-        ("E: +markets=h2h,totals",  {"apiKey": key, "regions": "eu", "markets": "h2h,totals"}),
-        ("F: sin regions",          {"apiKey": key, "markets": "h2h"}),
-        ("G: regions=us",           {"apiKey": key, "regions": "us", "markets": "h2h"}),
-        ("H: regions=uk",           {"apiKey": key, "regions": "uk", "markets": "h2h"}),
+        ("E: +markets=h2h,totals", {"apiKey": key, "regions": "eu", "markets": "h2h,totals"}),
+        ("F: sin regions", {"apiKey": key, "markets": "h2h"}),
     ]
 
     lineas = [f"🔑 KEY len: {len(key)}", ""]
@@ -1970,7 +2286,7 @@ async def cmd_diagodds(update, context):
 
 
 # ============================================================================
-# /DIAGMATCHES — Lista partidos con cuotas de Pinnacle
+# /DIAGMATCHES
 # ============================================================================
 async def cmd_diagmatches(update, context):
     if update.effective_user.id != ADMIN_ID:
@@ -2030,7 +2346,7 @@ def main():
         log("❌ Falta DATABASE_URL")
         return
     if not ODDS_API_KEY:
-        log("⚠️ Falta ODDS_API_KEY — las cuotas no estarán disponibles")
+        log("⚠️ Falta ODDS_API_KEY — sin Pinnacle, pero el modelo sigue funcionando")
 
     init_pool()
     init_db()
@@ -2041,7 +2357,7 @@ def main():
     log(f"🔒 Beta cerrada: {'SÍ' if BETA_CERRADA else 'NO'} ({len(BETA_WHITELIST)} users)")
     log(f"🏦 The Odds API: {'ON' if ODDS_API_KEY else 'OFF'}")
     log(f"💵 Margen casa: {CASA_MARGEN*100:.0f}%")
-    log(f"🎯 Casa: {ODDS_BOOKMAKER.upper()} | Región: {ODDS_REGION} | Markets: {ODDS_MERCADOS}")
+    log(f"🎲 MonteCarlo: {N_SIMULACIONES} simulaciones · rho={RHO_DC}")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
