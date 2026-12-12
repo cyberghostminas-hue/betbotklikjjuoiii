@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 🏆 MaxStats Casa de Apuestas — Beta 1.0 (todo en un solo archivo)
-- Cuotas: The Odds API (Pinnacle como ancla + margen de casa)
+- Cuotas: The Odds API — SOLO Pinnacle, región EU
 - Datos: Football-Data.org
 - Wallet transaccional en Postgres
 - Depósitos por captura → grupo admin → aprobar/rechazar
@@ -37,24 +37,31 @@ except ImportError:
 # ============================================================================
 # CONFIG
 # ============================================================================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
-FD_KEY = os.getenv("FOOTBALL_DATA_KEY", "")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
-DATABASE_URL = os.getenv("DATABASE_URL", "")
-GEMINI_KEY = os.getenv("GEMINI_KEY", "")
-ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+def _env(key, default=""):
+    """Lee variable de entorno y la limpia (sin espacios, tabs, \r, \n)."""
+    v = os.getenv(key, default)
+    if v is None: return default
+    return v.strip().replace("\t", "").replace("\r", "").replace("\n", "")
 
-TARJETA = os.getenv("TARJETA", "0000 0000 0000 0000")
-NUM_VERIFICACION = os.getenv("NUM_VERIFICACION", "00000000")
-DEPOSITO_MIN = float(os.getenv("DEPOSITO_MIN", "100"))
-DEPOSITO_MAX = float(os.getenv("DEPOSITO_MAX", "100000"))
-RETIRO_MIN = float(os.getenv("RETIRO_MIN", "100"))
-APUESTA_MIN = float(os.getenv("APUESTA_MIN", "10"))
-APUESTA_MAX = float(os.getenv("APUESTA_MAX", "5000"))
+
+TELEGRAM_TOKEN = _env("TELEGRAM_TOKEN")
+FD_KEY = _env("FOOTBALL_DATA_KEY")
+ADMIN_ID = int(_env("ADMIN_ID", "0") or "0")
+ADMIN_GROUP_ID = int(_env("ADMIN_GROUP_ID", "0") or "0")
+DATABASE_URL = _env("DATABASE_URL")
+GEMINI_KEY = _env("GEMINI_KEY")
+ODDS_API_KEY = _env("ODDS_API_KEY")
+
+TARJETA = _env("TARJETA", "0000 0000 0000 0000")
+NUM_VERIFICACION = _env("NUM_VERIFICACION", "00000000")
+DEPOSITO_MIN = float(_env("DEPOSITO_MIN", "100"))
+DEPOSITO_MAX = float(_env("DEPOSITO_MAX", "100000"))
+RETIRO_MIN = float(_env("RETIRO_MIN", "100"))
+APUESTA_MIN = float(_env("APUESTA_MIN", "10"))
+APUESTA_MAX = float(_env("APUESTA_MAX", "5000"))
 
 # Beta cerrada
-_beta_raw = os.getenv("BETA_WHITELIST", "")
+_beta_raw = _env("BETA_WHITELIST", "")
 BETA_WHITELIST = {int(x) for x in _beta_raw.split(",") if x.strip().isdigit()}
 BETA_CERRADA = bool(BETA_WHITELIST)
 
@@ -64,7 +71,7 @@ TTL_FIXTURES = 1800
 TTL_ESTADO_PARTIDO = 60
 
 BASE = "https://api.football-data.org/v4"
-HEADERS_FD = {"X-Auth-Token": FD_KEY}
+HEADERS_FD = {"X-Auth-Token": FD_KEY} if FD_KEY else {}
 
 _last_call = 0.0
 _pool = None
@@ -72,12 +79,18 @@ _llm_model = None
 
 
 # ============================================================================
-# THE ODDS API — CONFIG Y NORMALIZACIÓN
+# THE ODDS API — SOLO PINNACLE, REGIÓN EU
 # ============================================================================
 ODDS_BASE = "https://api.the-odds-api.com/v4"
-CASA_MARGEN = float(os.getenv("CASA_MARGEN", "0.05"))
+CASA_MARGEN = float(_env("CASA_MARGEN", "0.05"))
 
-CASAS_PREFERIDAS = ["pinnacle", "betfair_ex_eu", "onexbet", "williamhill", "bet365"]
+# SOLO Pinnacle, SOLO región EU (una sola región para evitar 422)
+ODDS_REGION = "eu"
+ODDS_BOOKMAKER = "pinnacle"
+
+# Mercado base. Si da 422, se reintenta solo con h2h
+ODDS_MERCADOS = "h2h,totals"
+ODDS_MERCADOS_FALLBACK = "h2h"
 
 LIGAS_ODDS = {
     "2014": "soccer_spain_la_liga",
@@ -94,7 +107,6 @@ LIGAS_ODDS = {
     "2152": "soccer_usa_mls",
 }
 
-MERCADOS_API = "h2h,totals"
 TTL_CUOTAS = 1800
 
 
@@ -127,6 +139,9 @@ ALIASES = {
     'sporting': 'sporting cp', 'sporting lisboa': 'sporting cp',
     'porto': 'fc porto', 'benfica': 'sl benfica', 'braga': 'sc braga',
     'psv': 'psv eindhoven',
+    'sassuolo calcio': 'sassuolo',
+    'us lecce': 'lecce',
+    'us sassuolo': 'sassuolo',
 }
 
 
@@ -137,10 +152,10 @@ def _normalizar_nombre(s):
         s = s.replace(ch, ' ')
     s = ' '.join(s.split())
     for prefix in ['fc ', 'cf ', 'sc ', 'as ', 'ac ', 'ss ', 'ssc ',
-                   'ud ', 'cd ', 'rc ', 'rcd ']:
+                   'ud ', 'cd ', 'rc ', 'rcd ', 'us ']:
         if s.startswith(prefix):
             s = s[len(prefix):]; break
-    for suffix in [' fc', ' cf', ' sc', ' afc', ' ac', ' fk', ' bk']:
+    for suffix in [' fc', ' cf', ' sc', ' afc', ' ac', ' fk', ' bk', ' calcio']:
         if s.endswith(suffix):
             s = s[:-len(suffix)]; break
     s = s.strip()
@@ -165,20 +180,8 @@ def cuota_con_margen(cuota_ancla, margen=CASA_MARGEN):
     return round(cuota_ancla * (1 - margen), 2)
 
 
-def _elegir_casa(bookmakers):
-    if not bookmakers:
-        return None, None
-    por_key = {bm.get("key"): bm for bm in bookmakers}
-    for pref in CASAS_PREFERIDAS:
-        if pref in por_key:
-            return pref, por_key[pref]
-    for bm in bookmakers:
-        if any(m.get("key") == "h2h" for m in bm.get("markets", [])):
-            return bm.get("key"), bm
-    return None, None
-
-
-def _extraer_cuotas(casa_bm, home_norm, away_norm):
+def _extraer_cuotas_pinnacle(casa_bm, home_norm, away_norm):
+    """Extrae cuotas de un bookmaker (asumimos Pinnacle)."""
     out = {}
     if not casa_bm: return out
     for market in casa_bm.get("markets", []):
@@ -209,77 +212,126 @@ def _extraer_cuotas(casa_bm, home_norm, away_norm):
                 elif point == 3.5:
                     if "over" in name: out["over_35"] = price
                     elif "under" in name: out["under_35"] = price
-        elif key == "btts":
-            for o in market.get("outcomes", []):
-                name = (o.get("name") or "").lower()
-                price = o.get("price")
-                if not price: continue
-                if name in ("yes", "si", "sí"): out["btts_si"] = price
-                elif name in ("no",): out["btts_no"] = price
     return out
 
 
+def _odds_request(url, params):
+    """Hace la petición a The Odds API y devuelve (data, error_msg).
+    Loguea el cuerpo del error para diagnóstico.
+    """
+    try:
+        r = requests.get(url, params=params, timeout=20)
+    except Exception as e:
+        return None, f"red: {e}"
+
+    if r.status_code == 200:
+        return r.json(), None
+    if r.status_code == 401:
+        return None, "401 key inválida"
+    if r.status_code == 429:
+        return None, "429 rate limit"
+    if r.status_code == 422:
+        try:
+            body = r.json()
+            return None, f"422 {body}"
+        except:
+            return None, f"422 {r.text[:300]}"
+    return None, f"{r.status_code} {r.text[:300]}"
+
+
 def obtener_cuotas(liga_fd, equipo_local, equipo_visitante, cache_get, cache_set):
+    """
+    Obtiene cuotas de Pinnacle (región EU) para un partido.
+    1) Intenta con h2h,totals.
+    2) Si da 422, reintenta con h2h solo.
+    Devuelve {"casa_ancla": "pinnacle", "cuotas": {...}, "cuotas_raw": {...}} o None.
+    """
     if not ODDS_API_KEY:
+        log("⚠️ Odds API: sin ODDS_API_KEY")
         return None
+
     liga_odds = LIGAS_ODDS.get(liga_fd)
     if not liga_odds:
+        log(f"⚠️ Odds: liga {liga_fd} no mapeada")
         return None
+
     home_norm = _normalizar_nombre(equipo_local)
     away_norm = _normalizar_nombre(equipo_visitante)
     if not home_norm or not away_norm:
+        log(f"⚠️ Odds: nombres vacíos ({equipo_local!r}, {equipo_visitante!r})")
         return None
+
     cache_key = f"odds_{liga_odds}_{home_norm}_{away_norm}"
     cached = cache_get(cache_key, TTL_CUOTAS)
     if cached is not None:
         return cached
-    try:
-        url = f"{ODDS_BASE}/sports/{liga_odds}/odds"
-        params = {
-            "apiKey": ODDS_API_KEY,
-            "regions": "eu,uk",
-            "markets": MERCADOS_API,
-            "oddsFormat": "decimal",
+
+    url = f"{ODDS_BASE}/sports/{liga_odds}/odds"
+
+    # Intento 1: h2h + totals
+    base_params = {
+        "apiKey": ODDS_API_KEY,
+        "regions": ODDS_REGION,
+        "markets": ODDS_MERCADOS,
+        "bookmakers": ODDS_BOOKMAKER,   # solo Pinnacle
+        "oddsFormat": "decimal",
+    }
+    data, err = _odds_request(url, base_params)
+
+    # Intento 2: si 422, solo h2h
+    if data is None and err and err.startswith("422"):
+        log(f"⚠️ 422 con markets={ODDS_MERCADOS}, reintentando solo h2h → {err}")
+        base_params["markets"] = ODDS_MERCADOS_FALLBACK
+        data, err = _odds_request(url, base_params)
+
+    if data is None:
+        log(f"❌ Odds API fallo: {err}")
+        return None
+
+    if not data:
+        log(f"📭 Odds: 0 partidos en {liga_odds} para {equipo_local} vs {equipo_visitante}")
+        return None
+
+    log(f"🔎 Odds: {len(data)} partidos en {liga_odds}, buscando '{home_norm}' vs '{away_norm}'")
+
+    for match in data:
+        api_home = _normalizar_nombre(match.get("home_team", ""))
+        api_away = _normalizar_nombre(match.get("away_team", ""))
+        if not _nombres_coinciden(home_norm, api_home): continue
+        if not _nombres_coinciden(away_norm, api_away): continue
+
+        # Buscar Pinnacle
+        bms = match.get("bookmakers", [])
+        pinn = next((bm for bm in bms if bm.get("key") == ODDS_BOOKMAKER), None)
+        if not pinn:
+            log(f"⚠️ {equipo_local} vs {equipo_visitante}: sin Pinnacle (casas: {[b.get('key') for b in bms]})")
+            continue
+
+        cuotas_raw = _extraer_cuotas_pinnacle(pinn, home_norm, away_norm)
+        if not cuotas_raw:
+            log(f"⚠️ {equipo_local} vs {equipo_visitante}: Pinnacle sin cuotas extraíbles")
+            continue
+
+        cuotas_finales = {}
+        for k, v in cuotas_raw.items():
+            c = cuota_con_margen(v)
+            if c:
+                cuotas_finales[k] = c
+
+        if not cuotas_finales:
+            continue
+
+        result = {
+            "casa_ancla": ODDS_BOOKMAKER,
+            "cuotas": cuotas_finales,
+            "cuotas_raw": cuotas_raw,
         }
-        r = requests.get(url, params=params, timeout=20)
-        if r.status_code == 401:
-            log("⚠️ Odds API: key inválida"); return None
-        if r.status_code == 429:
-            log("⚠️ Odds API: rate limit"); return None
-        if r.status_code != 200:
-            log(f"⚠️ Odds API {r.status_code}"); return None
-        data = r.json()
-        for match in data:
-            api_home = _normalizar_nombre(match.get("home_team", ""))
-            api_away = _normalizar_nombre(match.get("away_team", ""))
-            if not _nombres_coinciden(home_norm, api_home): continue
-            if not _nombres_coinciden(away_norm, api_away): continue
-            casa_key, casa_bm = _elegir_casa(match.get("bookmakers", []))
-            if not casa_bm:
-                continue
-            cuotas_raw = _extraer_cuotas(casa_bm, home_norm, away_norm)
-            if not cuotas_raw:
-                continue
-            cuotas_finales = {}
-            for k, v in cuotas_raw.items():
-                c = cuota_con_margen(v)
-                if c:
-                    cuotas_finales[k] = c
-            if not cuotas_finales:
-                continue
-            result = {
-                "casa_ancla": casa_key,
-                "cuotas": cuotas_finales,
-                "cuotas_raw": cuotas_raw,
-            }
-            cache_set(cache_key, result)
-            log(f"💰 Cuotas {casa_key}: {equipo_local} vs {equipo_visitante}")
-            return result
-        log(f"📭 Sin cuotas: {equipo_local} vs {equipo_visitante}")
-        return None
-    except Exception as e:
-        log(f"⚠️ Odds API: {e}")
-        return None
+        cache_set(cache_key, result)
+        log(f"💰 Cuotas Pinnacle: {equipo_local} vs {equipo_visitante} → {list(cuotas_finales.keys())}")
+        return result
+
+    log(f"📭 {equipo_local} vs {equipo_visitante}: no encontrado en la respuesta de la API")
+    return None
 
 
 # ============================================================================
@@ -484,7 +536,7 @@ TEXTO_TERMINOS = (
     "👋 Hola, soy <b>Max</b>.\n\n"
     "Esta es una <b>beta cerrada</b> de la casa de apuestas MaxStats.\n\n"
     "📊 <b>1. Cómo funciona</b>\n"
-    "Cuotas reales de casas de apuestas (The Odds API) + margen del 5%. "
+    "Cuotas reales de Pinnacle (The Odds API) + margen del 5%. "
     "Apuestas Full Match (90 min).\n\n"
     "💵 <b>2. Dinero</b>\n"
     "Depósitos por transferencia, aprobados manualmente por un admin. "
@@ -610,8 +662,14 @@ def _get(endpoint, params=None, ttl=3600):
     global _last_call
     d = time.time() - _last_call
     if d < 6: time.sleep(6 - d)
+
+    token = (FD_KEY or "").strip().replace("\t", "").replace("\n", "").replace("\r", "")
+    if not token:
+        raise Exception("FOOTBALL_DATA_KEY vacío o inválido")
+    headers = {"X-Auth-Token": token}
+
     try:
-        r = requests.get(f"{BASE}/{endpoint}", headers=HEADERS_FD, params=params, timeout=20)
+        r = requests.get(f"{BASE}/{endpoint}", headers=headers, params=params, timeout=20)
     except requests.RequestException as e: raise Exception(f"Red: {e}")
     _last_call = time.time()
     if r.status_code == 429: raise Exception("Rate limit")
@@ -913,7 +971,7 @@ async def bet_match_cb(update, context):
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data="bet:paises")]]))
         return
 
-    await q.edit_message_text("⏳ Buscando cuotas reales...", parse_mode="HTML")
+    await q.edit_message_text("⏳ Buscando cuotas en Pinnacle...", parse_mode="HTML")
 
     cuotas_data = await asyncio.to_thread(
         obtener_cuotas, info_m["fd_cid"], info_m["home"], info_m["away"],
@@ -921,9 +979,9 @@ async def bet_match_cb(update, context):
 
     if not cuotas_data:
         await q.edit_message_text(
-            f"⚠️ No hay cuotas disponibles para:\n\n"
+            f"⚠️ No hay cuotas de Pinnacle para:\n\n"
             f"<b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n\n"
-            f"Puede que el partido esté muy lejos o no esté cubierto aún. "
+            f"Puede que el partido esté muy lejos o Pinnacle no haya abierto mercado aún. "
             f"Prueba otro o espera unas horas.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️", callback_data=f"bet:liga:{info_m['fd_cid']}")]]))
@@ -983,7 +1041,7 @@ async def bet_match_cb(update, context):
     await q.edit_message_text(
         f"🎯 <b>{esc(info_m['home'])} vs {esc(info_m['away'])}</b>\n"
         f"📅 {ajustar_fecha_mostrar(info_m['utc'])}\n"
-        f"🏦 Casa ancla: <i>{esc(casa_ancla)}</i> (+{CASA_MARGEN*100:.0f}% margen)\n\n"
+        f"🏦 Casa: <i>{esc(casa_ancla)}</i> (+{CASA_MARGEN*100:.0f}% margen)\n\n"
         f"Elige un mercado:",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -1172,7 +1230,7 @@ FUNCIONALIDADES:
 - Apostar: menú → país → liga → partido → mercado → selección → stake.
 - Mi Dinero → Depositar (transferencia + captura al grupo admin) / Retirar.
 - Mis Apuestas: historial y estado en vivo.
-- Cuotas: casas reales vía The Odds API con margen del {MARGEN:.0f}%.
+- Cuotas: Pinnacle (The Odds API) con margen del {MARGEN:.0f}%.
 
 REGLAS:
 - Depósito mínimo: {DEP_MIN:.0f} CUP. Retiro mínimo: {RET_MIN:.0f} CUP.
@@ -1714,7 +1772,7 @@ def main():
     log(f"🔒 Beta cerrada: {'SÍ' if BETA_CERRADA else 'NO'} ({len(BETA_WHITELIST)} users)")
     log(f"🏦 The Odds API: {'ON' if ODDS_API_KEY else 'OFF'}")
     log(f"💵 Margen casa: {CASA_MARGEN*100:.0f}%")
-    log(f"🎯 Casa ancla: Pinnacle (fallback: mejor disponible)")
+    log(f"🎯 Casa: {ODDS_BOOKMAKER.upper()} | Región: {ODDS_REGION} | Markets: {ODDS_MERCADOS}")
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
 
