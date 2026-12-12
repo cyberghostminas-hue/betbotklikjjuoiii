@@ -1831,8 +1831,9 @@ def main():
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
 
     for cmd, fn in [("start", cmd_start), ("menu", cmd_menu),
-                     ("terminos", cmd_terminos), ("whoami", cmd_whoami),
-                     ("admin", cmd_admin)]:
+                 ("terminos", cmd_terminos), ("whoami", cmd_whoami),
+                 ("admin", cmd_admin), ("diagodds", cmd_diagodds)]:
+    app.add_handler(CommandHandler(cmd, fn))
         app.add_handler(CommandHandler(cmd, fn))
 
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
