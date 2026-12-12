@@ -1787,7 +1787,51 @@ async def cmd_diagodds(update, context):
     for i in range(0, len(texto), 4000):
         await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
 
+async def cmd_diagmatches(update, context):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    await update.message.reply_text("🔍 Listando partidos con cuotas de Pinnacle...")
 
+    BASE = "https://api.the-odds-api.com/v4"
+    ligas = {
+        "soccer_spain_la_liga": "🇪🇸 La Liga",
+        "soccer_epl": "🏴 Premier League",
+        "soccer_italy_serie_a": "🇮🇹 Serie A",
+        "soccer_germany_bundesliga": "🇩🇪 Bundesliga",
+        "soccer_france_ligue_one": "🇫🇷 Ligue 1",
+    }
+
+    lineas = []
+    for liga_key, liga_nombre in ligas.items():
+        try:
+            r = requests.get(
+                f"{BASE}/sports/{liga_key}/odds",
+                params={
+                    "apiKey": ODDS_API_KEY,
+                    "regions": "eu",
+                    "markets": "h2h",
+                    "bookmakers": "pinnacle",
+                    "oddsFormat": "decimal",
+                },
+                timeout=20,
+            )
+            if r.status_code != 200:
+                lineas.append(f"\n{liga_nombre}: ❌ {r.status_code}")
+                continue
+            data = r.json()
+            if not data:
+                lineas.append(f"\n{liga_nombre}: (sin partidos con cuotas)")
+                continue
+            lineas.append(f"\n{liga_nombre}: {len(data)} partidos")
+            for m in data[:5]:
+                lineas.append(f"  · {m['home_team']} vs {m['away_team']}")
+        except Exception as e:
+            lineas.append(f"\n{liga_nombre}: ERROR {e}")
+        await asyncio.sleep(0.3)
+
+    texto = "\n".join(lineas) if lineas else "Sin datos"
+    for i in range(0, len(texto), 4000):
+        await update.message.reply_text(f"<pre>{esc(texto[i:i+4000])}</pre>", parse_mode="HTML")
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -1815,9 +1859,10 @@ def main():
     app.add_handler(CallbackQueryHandler(auth_middleware), group=-1)
 
     for cmd, fn in [("start", cmd_start), ("menu", cmd_menu),
-                     ("terminos", cmd_terminos), ("whoami", cmd_whoami),
-                     ("admin", cmd_admin), ("diagodds", cmd_diagodds)]:
-        app.add_handler(CommandHandler(cmd, fn))
+                 ("terminos", cmd_terminos), ("whoami", cmd_whoami),
+                 ("admin", cmd_admin), ("diagodds", cmd_diagodds),
+                 ("diagmatches", cmd_diagmatches)]:
+    app.add_handler(CommandHandler(cmd, fn))
 
     app.add_handler(CallbackQueryHandler(tyc_cb, pattern="^tyc:"))
     app.add_handler(CallbackQueryHandler(menu_main_cb, pattern="^menu:main$"))
