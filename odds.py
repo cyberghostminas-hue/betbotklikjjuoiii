@@ -94,7 +94,7 @@ LIGAS_ODDS = {
     "2152": "soccer_usa_mls",
 }
 
-MERCADOS_API = "h2h,totals,btts"
+MERCADOS_API = "h2h,totals"
 TTL_CUOTAS = 1800
 
 
